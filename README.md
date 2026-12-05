@@ -50,7 +50,7 @@ poor iron 'n' rich tokenz
     pip install -r requirements.txt
     
 ## 4. Run
-    python pblc [--config cfg.json]
+    python main.py
 
 
 
