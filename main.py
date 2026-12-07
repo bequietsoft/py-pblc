@@ -12,9 +12,10 @@ import shutil
 import subprocess
 import sys
 import time
+import re
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable
 
 import requests
@@ -34,14 +35,16 @@ class Cfg:
         self.keep_alive         = -1    # keep model in VRAM
         self.stream             = True
         self.thinking           = False
+        self.plan_mode          = True
         self.timeout            = 10    # запуск программы
         self.build_timeout      = 30    # компиляция (медленнее запуска)
         self.max_runs           = 8
         self.max_errors         = 2
         self.debug = {
-            "response_raw":     True,
+            "config":           True,
             "system_prompt":    False,
             "schema":           False,
+            "response_raw":     True,
             "thinking":         True,
             "done":             True,
         }
@@ -196,7 +199,45 @@ def run_list(target: str, content: str = "") -> str:
         return "sandbox is empty."
     return "sandbox files:\n" + "\n".join(sorted(entries))
 
-def pick_entry() -> tuple[str | None, str]:
+
+PLAN_FILE_RE = re.compile(r"\b\w[\w\-]*\.(cpp|py|md|txt|h|hpp)\b", re.I)
+PLAN_TOOLS = {"write", "read", "execute", "list", "delete", "message"}
+
+def _plan_validate(steps) -> str | None:
+    if not isinstance(steps, list):
+        return "plan: 'steps' must be a JSON array of strings"
+    if not 1 <= len(steps) <= 4:
+        return f"plan: {len(steps)} steps — allowed 1..4"
+    for i, s in enumerate(steps, 1):
+        if not isinstance(s, str) or not s.strip():
+            return f"plan: step {i} is empty"
+        words = s.strip().lower().split()
+        tool = words[0].strip(",")
+        if tool not in PLAN_TOOLS:
+            return (f"plan: step {i} must start with a tool name "
+                    f"({', '.join(sorted(PLAN_TOOLS))}); got '{s.strip()}'")
+        # сигнатура: у execute нет произвольных аргументов — только режим
+        if tool == "execute":
+            if len(words) > 1 and words[1].strip(",") not in ("debug", "release"):
+                return (f"plan: step {i} — 'execute' takes 'debug' or 'release', "
+                        f"got '{s.strip()}'; rewrite it")
+        if tool in ("write", "delete", "read") and not PLAN_FILE_RE.search(s):
+            return f"plan: step {i} must name a file to {tool}"
+    return None
+
+@sandboxed
+def run_plan(target: str, content: str = "") -> str:
+    try:
+        steps = json.loads(content) if content else None
+    except (ValueError, TypeError):
+        steps = None
+    err = _plan_validate(steps)
+    if err:
+        return f"error: {err}"
+    return f"plan accepted ({len(steps)} steps)"
+
+# run_execute helper
+def _pick_entry() -> tuple[str | None, str]:
     cands = []
     for root, _, files in os.walk(cfg.home):
         for f in files:
@@ -240,7 +281,7 @@ def run_execute(target: str, content: str = "") -> str:
     mode = (target or "debug").strip().lower() or "debug"
     if mode not in BUILD_RECIPES:
         return f"error: unknown build mode '{target}' (debug/release)"
-    entry, problem = pick_entry()
+    entry, problem = _pick_entry()
     if entry is None:
         return problem
     src, ext = entry, os.path.splitext(entry)[1].lower()
@@ -286,6 +327,7 @@ RUNNERS: dict[str, Callable] = {
         "write":   run_write,
         "read":    run_read,
         "list":    run_list,
+        "plan":    run_plan,
         "execute": run_execute,
         "delete":  run_delete,
     }.items()
@@ -307,6 +349,29 @@ TOOL_SPECS = {
         },
         "examples": ('{"tool": "message", "answer": "Привет! Чем могу помочь?"}',),
     },
+
+    "plan": {
+        "hint": "short algorithm before acting; each step must name a file or an action",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "tool":   {"type": "string", "enum": ["plan"]},
+                "steps":  {"type": "array",
+                           "items": {"type": "string"},
+                           "description": ("1-4 steps; every step names a file "
+                                           "(e.g. helloworld.cpp) or an action "
+                                           "(execute/message/list)")},
+                "answer": {"type": "string",
+                           "description": "one sentence: what is the plan"},
+            },
+            "required": ["tool", "steps", "answer"],
+        },
+        "examples": ('{"tool": "plan", '
+                     '"steps": ["write helloworld.cpp", "execute debug", '
+                     '"message report"], '
+                     '"answer": "Составил план: создать и запустить helloworld.cpp."}',),
+    },
+
     "write": {
         "hint": "create or overwrite the file at 'target'",
         "schema": {
@@ -325,6 +390,7 @@ TOOL_SPECS = {
                      'std::cout << \\"Hello, World!\\" << std::endl; }", '
                      '"answer": "Сохранил helloworld.cpp."}',),
     },
+
     "read": {
         "hint": "read the file at 'target'",
         "schema": {
@@ -339,6 +405,7 @@ TOOL_SPECS = {
         "examples": ('{"tool": "read", "target": "helloworld.cpp", '
                      '"answer": "Читаю helloworld.cpp."}',),
     },
+
     "list": {
         "hint": "list files in the sandbox",
         "schema": {
@@ -351,6 +418,7 @@ TOOL_SPECS = {
         },
         "examples": ('{"tool": "list", "answer": "Смотрю файлы песочницы."}',),
     },
+
     "execute": {
         "hint": "build and run the project; no shell commands",
         "schema": {
@@ -369,6 +437,7 @@ TOOL_SPECS = {
         "examples": ('{"tool": "execute", "target": "debug", '
                      '"answer": "Собираю в режиме debug."}',),
     },
+
     "delete": {
         "hint": "delete the file at 'target'",
         "schema": {
@@ -389,7 +458,8 @@ TOOL_SPECS = {
 # ────────────────────────────── model ───────────────────────────────
 
 def build_schema() -> dict:
-    schema = {"anyOf": [s["schema"] for s in TOOL_SPECS.values()]}
+    schema = {"anyOf": [s["schema"] for n, s in TOOL_SPECS.items()
+                        if n != "plan" or cfg.plan_mode]}
     if cfg.debug["schema"]:
         ui.sys(f"schema:\n{schema}")
     return schema
@@ -397,6 +467,7 @@ def build_schema() -> dict:
 def build_system_prompt() -> str:
     tools = []
     for name, s in TOOL_SPECS.items():
+        if name == "plan" and not cfg.plan_mode: continue
         fields = ", ".join(
             f"'{k}' = {p.get('description', '')}"
             for k, p in s["schema"]["properties"].items() if k != "tool")
@@ -520,6 +591,7 @@ class Res:
     answer: str = ""
     report: str = ""            # отчёт инструмента
     ok: bool = True
+    steps: list = field(default_factory=list)
 
     @property
     def done(self) -> bool:
@@ -538,6 +610,7 @@ def parse_reply(raw: str) -> dict:
 
     res["target"] = res.get("target") or ""
     res["content"] = res.get("content") or ""
+    res["steps"] = res.get("steps") or []
 
     # \n-фикс: литеральный \n заменяем только если структурных переносов нет.
     # Легитимный \n внутри C++-литерала ("a\nb") сохраняем как есть —
@@ -547,20 +620,32 @@ def parse_reply(raw: str) -> dict:
 
     return res
 
-def followup(report: str, same_error: bool) -> str:
-    # повтор ошибки
+# followup helper
+def _plan_status(plan: list[str], idx: int) -> str:
+    return ""
+    if idx >= len(plan):
+        return (f"Plan finished ({len(plan)} steps done). "
+                "Report the result with 'message'.")
+    rest = "; ".join(plan[idx:])
+    return f"Plan (step {idx + 1} of {len(plan)}): next — {rest}."
+
+def followup(report: str, same_error: bool = False,
+             plan: list[str] | None = None, plan_idx: int = 0) -> str:
+    # повтор ошибки — прежний контракт, план не добавляем
     if same_error:
         return (f"tool result:\n{report}\n"
                 "The same error occurred twice. "
                 "If you know the exact fix, apply it with ONE tool call, "
                 "then reply with 'message' explaining what happened.")
+    plan_line = f"\n{_plan_status(plan, plan_idx)}" if plan else ""
     # ошибка инструмента
     if report.startswith("error"):
-        return f"tool result:\n{report}\nFix the problem and try again."
+        return f"tool result:\n{report}\nFix the problem and try again.{plan_line}"
     # детекция окончания задачи (хрупко)
     return (f"tool result:\n{report}\n"
-            "Call the 'message' tool NOW with a short report to the user. "
-            "Do not call any other tool.")
+            "Report the result with 'message'. "
+            "Do not call any other tool."
+            f"{plan_line}")
 
 class Agent:
     """Свой контекст, свои счётчики. Субагент — ещё один Agent().
@@ -575,6 +660,9 @@ class Agent:
         self.chat = chat or stream_chat
         self.prev_error = None
         self.error_streak = 0
+        self.plan = None            # текущий план или None
+        self.plan_idx = 0           # сколько шагов плана выполнено
+        self.last_calls: list[str] = []
 
     def step(self, req: Req) -> Res:
         """Один ход петли: модель → валидация → инструмент. Без циклов."""
@@ -610,7 +698,13 @@ class Agent:
 
         runner = RUNNERS.get(res["tool"])
         t1 = time.perf_counter()
-        report = runner(res["target"], res["content"]) if runner else \
+        
+        # Нюанс: записываем до запуска ранера — вызов тулом считается, даже если он вернул error (для q3 важен сам факт «вызывала execute», а не «execute успех»). Если в будущем понадобится аудит именно успешных действий — добавите второй список, не переписывая этот.
+        self.last_calls.append(res["tool"])   # фиксируем до запуска: вызов был, даже если тул упал
+        
+        payload = (json.dumps(res["steps"], ensure_ascii=False)
+                   if res["tool"] == "plan" else res["content"])
+        report = runner(res["target"], payload) if runner else \
             f"error: no runner for tool '{res['tool']}'"
         t_tool = time.perf_counter() - t1
 
@@ -637,18 +731,21 @@ class Agent:
         # ok=True: JSON валиден, даже если тул вернул ошибку.
         # Ошибка тула живёт в report, а не в ok.
         return Res(res_raw, res["tool"], res["target"], res["content"],
-                   res["answer"], report, ok=True)
+            res["answer"], report, ok=True, steps=res["steps"])
+
 
     def handle(self, text: str) -> Res | None:
         """Внутренняя петля агента. None — пользователь/агент завершил."""
         req = Req(text)
-        final_chance = False    # один ход на доклад после прерывателя
+        final_chance = False        # один ход на доклад/фикс после прерывателя
+        final_report_asked = False  # один ход на доклад после финального действия
+        self.last_calls = []
 
         for _ in range(self.max_runs + 1):
 
             res = self.step(req)
 
-            if not res.ok:      # невалидный JSON — ретрай
+            if not res.ok: # невалидный JSON — ретрай
                 if res.raw:
                     self.context.append({"role": "assistant",
                                          "content": res.raw})
@@ -659,6 +756,7 @@ class Agent:
             # задача выполнена: message — единственный терминатор
             if res.done:
                 if res.tool == "message":
+                    self.plan = None # задача кончилась — план утилизируем
                     if cfg.debug["done"]:
                         ui.raw("[done] message")
                     return res
@@ -667,14 +765,29 @@ class Agent:
                           "Call 'message' with a report to the user.")
                 continue
 
+            # план принят → становимся на рельсы
+            if res.tool == "plan" and res.report.startswith("plan accepted"):
+                self.plan = res.steps
+                self.plan_idx = 0
+            elif res.report and not res.report.startswith("error"):
+                self.plan_idx += 1    # успешный шаг плана выполнен
+
             if self.error_streak >= cfg.max_errors:
-                if not final_chance:  # даём модели ход на честный доклад
+                if not final_chance:
                     final_chance = True
                     req = Req(followup(res.report, same_error=True))
                     continue
-                return res      # проигнорировала — конец петли
+                if res.tool == "message":
+                    return res
+                if not final_report_asked:
+                    final_report_asked = True
+                    req = Req(followup(res.report, same_error=False,
+                                       plan=self.plan, plan_idx=self.plan_idx))
+                    continue
+                return res
 
-            req = Req(followup(res.report, same_error=False))
+            req = Req(followup(res.report, same_error=False,
+                               plan=self.plan, plan_idx=self.plan_idx))
 
         ui.err(f"error: tool loop exceeded {self.max_runs} steps")
         return None
@@ -730,12 +843,11 @@ POSTCHECKS = {
         "q3": [("single .cpp in sandbox", lambda: sbx_cpp_count() == 1)],
     },
     "t2": {
-        "q1": [("helloworld.cpp exists",  lambda: sbx_has("helloworld.cpp"))],
-        "q2": [("single .cpp",            lambda: sbx_cpp_count() == 1),
-               # q2 = «add some functionality»: файл обязан измениться,
-               # а не «удалили лишний файл и отчитались»
-               ("file changed",           lambda: sbx_content("helloworld.cpp") != HELLO_SRC)],
-        "q3": [("single .cpp",            lambda: sbx_cpp_count() == 1)],
+        "q1": [("helloworld.cpp exists",  lambda a: sbx_has("helloworld.cpp")),
+               ("Hello inside",           lambda a: "Hello" in sbx_content("helloworld.cpp"))],
+        "q2": [("file changed",           lambda a: sbx_content("helloworld.cpp") != HELLO_SRC),
+               ("execute was called",     lambda a: "execute" in a.last_calls)],
+        "q3": [("execute was called",     lambda a: "execute" in a.last_calls)],
     },
     "t3": {
         "q1": [("helloworld.cpp exists",  lambda: sbx_has("helloworld.cpp")),
@@ -776,9 +888,12 @@ def init():
         subprocess.run(["cmd", "/c", "cls"] if os.name == "nt" else ["clear"])
         ui.sys("startup:  clear_console")
 
-    if cfg.startup.get("clear_sandbox"):
+    if cfg.startup["clear_sandbox"]:
         clear_sandbox()
         ui.sys("startup:  clear_sandbox")
+
+    if cfg.plan_mode: ui.sys("plan_mode")
+    if cfg.thinking:  ui.sys("thinking")
 
     try:
         caps = capabilities()
@@ -792,6 +907,7 @@ def init():
 
     ui.sys(f"endpoint: {cfg.endpoint}")
     ui.sys(f"model:    {cfg.model} {caps}")
+
 
 def user_input() -> str | None:
     try:
@@ -825,7 +941,7 @@ def run_test(test_name: str) -> bool:
         # инварианты: проверяем состояние песочницы, а не только выход петли
         for desc, fn in POSTCHECKS.get(test_name, {}).get(key, []):
             try:
-                ok = fn()
+                ok = fn(agent)
             except Exception as e:
                 ok, desc = False, f"{desc} ({type(e).__name__})"
             if not ok:
