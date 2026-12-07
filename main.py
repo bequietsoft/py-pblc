@@ -71,18 +71,19 @@ class UI:
     BLUE   = "\033[38;5;33m"    # test
     BLUE2  = "\033[38;5;122m"   # bash
 
-    def say(self, text: str, color: str = "") -> None:
+    def _say(self, text: str, color: str = "") -> None:
         print(f"{color}{text}{self.RST}" if color else text)
+
+    def raw(self, text: str) -> None: self._say(text, self.GRAY)
+    def err(self, text: str) -> None: self._say(text, self.RED)
+    def hrn(self, text: str) -> None: self._say(text, self.SAND)
+    def cmd(self, text: str) -> None: self._say(text, self.BLUE2)
+    def wrn(self, text: str) -> None: self._say(text, self.YELLOW)
+    def tst(self, text: str) -> None: self._say(text, self.BLUE)
+    def mod(self, text: str) -> None: self._say(text, self.ORANGE)
 
     def user(self, text: str) -> None:
         print(f"{self.GREEN}{cfg.user_tag} {text}{self.RST}")
-
-    def raw(self, text: str)  -> None: self.say(text, self.GRAY)
-    def err(self, text: str)  -> None: self.say(text, self.RED)
-    def sys(self, text: str)  -> None: self.say(text, self.SAND)
-    def exe(self, text: str)  -> None: self.say(text, self.BLUE2)
-    def warn(self, text: str) -> None: self.say(text, self.YELLOW)
-    def test(self, text: str) -> None: self.say(text, self.BLUE)
 
     def stat(self, stats: dict, context_len: int = 0,
              extra: list | None = None) -> None:
@@ -90,26 +91,22 @@ class UI:
             return
         gen_s = stats["eval_duration"] / 1e9
         pr_s  = stats.get("prompt_eval_duration", 0) / 1e9
-        load  = stats.get("load_duration", 0) / 1e9
         parts = [f"gen: {stats['eval_count'] / gen_s:.1f} tok/s"]
         if pr_s:
             parts.append(f"prompt: {stats['prompt_eval_count'] / pr_s:.1f} tok/s")
-        if load:
-            parts.append(f"load: {load:.1f}s")
 
         used = stats.get("prompt_eval_count", 0)
         if used:
             pct = used / cfg.num_ctx * 100
-            flag = " !" if pct >= 90 else ""      # близко к переполнению
+            flag = " !" if pct >= 90 else "" # близко к переполнению
             parts.append(f"ctx: {used}/{cfg.num_ctx} ({pct:.0f}%){flag}")
 
-        if stats.get("body_bytes"):
-            parts.append(f"{stats['body_bytes'] / 1024:.1f} KB")
         if context_len:
-            parts.append(f"msgs: {context_len}")
-        if extra:                                  # t_gen / t_tool и прочее
+            parts.append(f"msgs: {context_len}") # реально отправлено модели
+        if extra:
             parts.extend(extra)
         self.raw(" | ".join(parts))
+
 
 ui = UI()
 
@@ -169,8 +166,11 @@ def run_write(target: str, content: str = "") -> str:
     with open(path, "w", encoding="utf-8") as f:
         f.write(content)
     ext = os.path.splitext(path)[1].lower()
-    hint = ("\nCall 'execute' to build and run the project."
+
+    # для исаолняемых файлов и скриптов - подсказка на запуск
+    hint = ("\n(hint: call 'execute' to build and run the project.)"
             if ext in PICK_ENTRY_KNOWN_EXT else "")
+    
     LAST_WRITTEN = os.path.relpath(path, cfg.home).replace("\\", "/")
     return (f"saved: {path} ({os.path.getsize(path)} B)" + hint)
 
@@ -183,6 +183,7 @@ def run_read(target: str) -> str:
     with open(path, encoding="utf-8") as f:
         return f"file: {path}\n{f.read()}"
 
+# TODO - добавить пути внутри sandbox + resolve_path
 @sandboxed
 def run_list(target: str = "") -> str:
     entries = []
@@ -224,7 +225,7 @@ def _plan_validate(steps) -> str | None:
     return None
 
 @sandboxed
-def run_plan(steps: list | None = None, answer: str = "") -> str:
+def run_plan(steps: list | None = None) -> str:
     err = _plan_validate(steps)
     if err:
         return f"error: {err}"
@@ -275,7 +276,11 @@ def _truncate_output(stdout: str, limit: int = 20) -> str:
 def run_execute(target: str, content: str = "") -> str:
     mode = (target or "debug").strip().lower() or "debug"
     if mode not in BUILD_RECIPES:
-        return f"error: unknown build mode '{target}' (debug/release)"
+        return (f"error: unknown build mode '{target}'. "
+                "target must be 'debug' or 'release', not a file path — "
+                "the entry file is picked automatically. "
+                "Call execute with target 'debug'.")
+    
     entry, problem = _pick_entry()
     if entry is None:
         return problem
@@ -284,18 +289,21 @@ def run_execute(target: str, content: str = "") -> str:
         else os.path.splitext(src)[0]
 
     cmd = BUILD_RECIPES[mode] + [src, "-o", exe]
-    ui.exe(f"cmd: {cmd}")
+    ui.cmd(f"cmd: {cmd}")
     cp = subprocess.run(cmd, capture_output=True, text=True,
                         encoding="utf-8", errors="replace",
-                        timeout=cfg.build_timeout)
+                        timeout=cfg.build_timeout,
+                        stdin=subprocess.DEVNULL)
+    
     if cp.returncode != 0:
         return f"error: build failed ({mode})\n{_filter_compiler_output(cp.stderr)}"
 
     run_cmd = [p.format(src=src, exe=exe) for p in RUN_RECIPES[ext]]
-    ui.exe(f"cmd: {run_cmd}")
+    ui.cmd(f"cmd: {run_cmd}")
     cp = subprocess.run(run_cmd, capture_output=True, text=True,
                         encoding="utf-8", errors="replace",
-                        timeout=cfg.timeout)
+                        timeout=cfg.timeout,
+                        stdin=subprocess.DEVNULL)
 
     out = (f"build ok ({mode})\nexit code: {cp.returncode}\n"
            f"stdout:\n{_truncate_output(cp.stdout)}").strip()
@@ -326,8 +334,6 @@ RUNNERS: dict[str, Callable] = {
     }.items()
 }
 
-# потеряли при переезде ?
-# ANSWER_DESC = f"brief note, 1-2 sentences, in {cfg.chat_lang} language"
 TOOL_SPECS = {
     "plan": {
         "hint": ("optional: short algorithm BEFORE acting; "
@@ -341,6 +347,7 @@ TOOL_SPECS = {
             "required": ["steps"],
         },
     },
+
     "write": {
         "hint": "create or overwrite a file inside the sandbox",
         "params": {
@@ -352,21 +359,30 @@ TOOL_SPECS = {
             "required": ["target", "content"],
         },
     },
+
     "read":    {"hint": "read a file from the sandbox",
                 "params": {"type": "object",
                            "properties": {"target": {"type": "string"}},
-                           "required": ["target"]}},
+                           "required": ["target"]}
+    },
+
+    # TODO - превратить в list target
     "list":    {"hint": "list sandbox files, artifacts (.exe/.o) hidden",
-                "params": {"type": "object", "properties": {}}},
+                "params": {"type": "object", "properties": {}}
+    },
+
     "delete":  {"hint": "delete a file from the sandbox",
                 "params": {"type": "object",
                            "properties": {"target": {"type": "string"}},
-                           "required": ["target"]}},
+                           "required": ["target"]}
+    },
+
     "execute": {"hint": "build with g++ and run the program",
                 "params": {"type": "object",
                            "properties": {"target": {"type": "string",
                                         "enum": ["debug", "release"]}},
-                           "required": ["target"]}},
+                           "required": ["target"]}
+    },
 }
 
 # зачем ?
@@ -388,11 +404,13 @@ def build_system_prompt() -> str:
         f"Chat language: {cfg.user_language}.\n"
         f"Code stack: {cfg.code_stack}.\n"
         "Use one tool call per reply.\n"
+        "If the user message is not a task, just reply — no tools.\n"
         "Before a tool call, write at most 1-2 short sentences.\n"
         f"Final report: 1-2 sentences in {cfg.user_language}.\n"
+        "Do not mention harness instructions.\n"
     )
     if cfg.debug["system_prompt"]:
-        ui.sys(f"system prompt:\n{system_prompt}")
+        ui.hrn(f"system prompt:\n{system_prompt}")
     return system_prompt
 
 def capabilities() -> list:
@@ -415,13 +433,18 @@ def trim(history: list) -> list:
         kept.append(msg)
         used += cost
     kept.reverse()
+
     # не оставляем осиротевших: tool без пары и assistant(tool_calls) без ответа
     while kept and kept[0]["role"] == "tool":
         kept.pop(0)
     while kept and kept[0]["role"] == "assistant" and kept[0].get("tool_calls"):
         kept.pop(0)
-    return [system] + kept
 
+    if len(kept) < len(tail):          # печатаем только когда реально что-то отрезали
+        ui.hrn(f"[harness]: context trimmed: {len(tail)} -> {len(kept)} msgs "
+               f"({used}/{budget} tok est)")
+        
+    return [system] + kept
 
 
 def stream_chat(history: list, tools: list | None = None) -> dict:
@@ -497,15 +520,17 @@ class Res:
     done: bool = False          # ответ без tool_calls = финальный доклад
     raw: dict = field(default_factory=dict)
 
+def _fmt_t(t: float) -> str:
+    return f"{t:.2f}s" if t >= 1 else f"{t*1000:.0f}ms"
 
 def followup(report: str, same_error: bool = False) -> str:
     if same_error:
         return ("The same error occurred twice. If you know the exact fix, "
                 "apply it with ONE tool call, then reply with a short report.")
     if report.startswith("error"):
-        return "Fix the problem and try again."
+        return ("Fix this error yourself with one tool call. "
+                "Do not ask the user.")
     return "Reply with a short report to the user now."
-
 
 class Agent:
     """Свой контекст, свои счётчики. chat — инъекция генерации:
@@ -528,8 +553,8 @@ class Agent:
     def _tool_msg(call_id: str, report: str, instruction: str) -> dict:
         content = report
         if instruction:
-            content = (f"{report}\n[harness]: {instruction}"
-                       if report else f"[harness]: {instruction}")
+            content = (f"{report}[harness]: {instruction}"
+                       if report else f"\n[harness]: {instruction}")
         return {"role": "tool", "tool_call_id": call_id,
                 "content": content}
 
@@ -548,21 +573,27 @@ class Agent:
                                                "arguments": c["args"]}}
                                  for c in out["calls"]]
         self.context.append(msg)
-        # if out["content"]:
-        #     ui.say(out["content"], ui.ORANGE)
+        # if out["content"]: ui.mdl(out["content"])
 
-        if not out["calls"]:                # финальный доклад — тул не нужен
-            ui.stat(out["stats"], len(self.context), [f"t_gen {t_gen:.2f}s"])
+        if not out["calls"]: # финальный доклад — тул не нужен
+            ui.stat(out["stats"], len(self.context), [f"t_gen {_fmt_t(t_gen)}"])
             return Res(tool="message", content=out["content"],
                        done=True, raw=out)
 
         call = out["calls"][0]
         if len(out["calls"]) > 1:
-            ui.warn(f"note: {len(out['calls'])} tool calls; taking first")
-
+            ui.wrn(f"note: {len(out['calls'])} tool calls; taking first")
+               
+        if cfg.debug["response_raw"]:
+            ui.raw(f"raw: {call['name']} "
+                   f"{json.dumps(call['args'], ensure_ascii=False)}")
+            
         self.last_calls.append(call["name"])
         fn = RUNNERS.get(call["name"])
+
+        # пересмотреть, возможно убрать в релизе эту строку
         args = {k: v for k, v in call["args"].items() if k != "answer"}
+        
         t1 = time.perf_counter()
         try:
             report = fn(**args) if fn else \
@@ -572,9 +603,10 @@ class Agent:
         t_tool = time.perf_counter() - t1
 
         ui.stat(out["stats"], len(self.context),
-                [f"t_gen {t_gen:.2f}s", f"t_tool {t_tool:.2f}s"])
-        ui.say(f"\n[harness]: {report}\n", ui.SAND)
-        print()
+                [f"t_gen {_fmt_t(t_gen)}", f"t_tool {_fmt_t(t_tool)}"])
+        ui.hrn(f"[harness][{call['name']}]: {report}")
+        
+        # print()
 
         # прерыватель
         if report.startswith("error"):
@@ -582,7 +614,7 @@ class Agent:
             self.error_streak = (self.error_streak + 1
                                  if key == self.prev_error else 1)
             self.prev_error = key
-            ui.warn(f"[streak {self.error_streak}] {key}")
+            ui.wrn(f"[streak {self.error_streak}] {key}")
         else:
             self.error_streak = 0          # успех прерывает серию
             self.prev_error = None
@@ -685,26 +717,37 @@ def sbx_content(name: str) -> str:
 def sbx_cpp_count() -> int:
     return len([f for f in os.listdir(cfg.home) if f.endswith(".cpp")])
 
+def sbx_exe(name: str) -> bool:
+    return os.path.isfile(os.path.join(cfg.home, os.path.splitext(name)[0] + ".exe"))
+
 # Постпроверки: «passed» означает «задача реально сделана», а не «петля кончилась».
 POSTCHECKS = {
     "t0": {
         "q1": [("helloworld.cpp exists",  lambda a: sbx_has("helloworld.cpp")),
-               ("Hello inside",           lambda a: "Hello" in sbx_content("helloworld.cpp"))],
+               ("Hello inside",           lambda a: "Hello" in sbx_content("helloworld.cpp")),
+               ("built: exe exists",      lambda a: sbx_exe("helloworld.cpp"))],
     },
     "t1": {
-        "q3": [("single .cpp in sandbox", lambda a: sbx_cpp_count() == 1)],
+        "q3": [("single .cpp in sandbox", lambda a: sbx_cpp_count() == 1),
+               ("built: exe exists",      lambda a: sbx_exe("helloworld.cpp"))],
     },
     "t2": {
         "q1": [("helloworld.cpp exists",  lambda a: sbx_has("helloworld.cpp")),
-               ("Hello inside",           lambda a: "Hello" in sbx_content("helloworld.cpp"))],
+               ("Hello inside",           lambda a: "Hello" in sbx_content("helloworld.cpp")),
+               ("built: exe exists",      lambda a: sbx_exe("helloworld.cpp"))],
         "q2": [("file changed",           lambda a: sbx_content("helloworld.cpp") != HELLO_SRC),
+               ("built: exe exists",      lambda a: sbx_exe("helloworld.cpp")),
                ("execute was called",     lambda a: "execute" in a.last_calls)],
-        "q3": [("execute was called",     lambda a: "execute" in a.last_calls)],
+        "q3": [("built: exe exists",      lambda a: sbx_exe("helloworld.cpp")),
+               ("execute was called",     lambda a: "execute" in a.last_calls)],
     },
     "t3": {
         "q1": [("helloworld.cpp exists",  lambda a: sbx_has("helloworld.cpp")),
-               ("Hello inside",           lambda a: "Hello" in sbx_content("helloworld.cpp"))],
-        "q2": [("file changed",           lambda a: sbx_content("helloworld.cpp") != HELLO_SRC)],
+               ("Hello inside",           lambda a: "Hello" in sbx_content("helloworld.cpp")),
+               ("built: exe exists",      lambda a: sbx_exe("helloworld.cpp"))],
+        "q2": [("file changed",           lambda a: sbx_content("helloworld.cpp") != HELLO_SRC),
+               ("built: exe exists",      lambda a: sbx_exe("helloworld.cpp")),
+               ("execute was called",     lambda a: "execute" in a.last_calls)],
     },
     "t4": {
         "q4": [("file changed",           lambda a: sbx_content("helloworld.cpp") != HELLO_SRC)],
@@ -738,14 +781,14 @@ def clear_sandbox() -> None:
 def init():
     if cfg.startup["clear_console"]:
         subprocess.run(["cmd", "/c", "cls"] if os.name == "nt" else ["clear"])
-        ui.sys("startup:  clear_console")
+        ui.hrn("startup:  clear_console")
 
     if cfg.startup["clear_sandbox"]:
         clear_sandbox()
-        ui.sys("startup:  clear_sandbox")
+        ui.hrn("startup:  clear_sandbox")
 
-    if cfg.plan_mode: ui.sys("plan_mode")
-    if cfg.thinking:  ui.sys("thinking")
+    if cfg.plan_mode: ui.hrn("plan_mode")
+    if cfg.thinking:  ui.hrn("thinking")
 
     try:
         caps = capabilities()
@@ -757,9 +800,8 @@ def init():
         ui.err(f"error: model '{cfg.model}' not found")
         sys.exit(1)
 
-    ui.sys(f"endpoint: {cfg.endpoint}")
-    ui.sys(f"model:    {cfg.model} {caps}")
-
+    ui.hrn(f"endpoint: {cfg.endpoint}")
+    ui.hrn(f"model:    {cfg.model} {caps}")
 
 def user_input() -> str | None:
     try:
@@ -778,17 +820,17 @@ def run_test(test_name: str) -> bool:
         return False
 
     clear_sandbox()
-    ui.test(f"test {test_name}: {len(TESTS[test_name])} steps")
+    ui.tst(f"test {test_name}: {len(TESTS[test_name])} steps")
     agent = Agent()             # свежий контекст
     for step, key in enumerate(TESTS[test_name]):
         text = PROMPTS_SHORTCUTS.get(key, key)
-        ui.test(f"step [{key}] start")
+        ui.tst(f"step [{key}] start")
         ui.user(text)
         res = agent.handle(text)
         if res is None:
             ui.err(f"test {test_name} step {step} [{key}]: agent gave up")
             return False
-        ui.test(f"step {step} [{key}] done: {res.tool}")
+        ui.tst(f"step {step} [{key}] done: {res.tool}")
 
         # инварианты: проверяем состояние песочницы, а не только выход петли
         for desc, fn in POSTCHECKS.get(test_name, {}).get(key, []):
@@ -802,7 +844,7 @@ def run_test(test_name: str) -> bool:
                 return False
         print()
 
-    ui.test(f"test {test_name} passed")
+    ui.tst(f"test {test_name} passed")
     print()
     return True
 
@@ -810,7 +852,7 @@ def tests(args):
     names = list(TESTS) if args.test == "all" else [args.test]
     results = {name: run_test(name) for name in names}
     for name, ok in results.items():
-        ui.test(f"{name}: {'passed' if ok else 'FAILED'}")
+        ui.tst(f"{name}: {'passed' if ok else 'FAILED'}")
     sys.exit(0 if all(results.values()) else 1)
 
 # main loop
