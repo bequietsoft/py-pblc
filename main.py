@@ -33,7 +33,7 @@ class Cfg:
         self.num_ctx            = 4096
         self.ctx_budget         = 0.6
         self.keep_alive         = -1    # keep model in VRAM
-        self.stream             = True
+        # self.stream             = True
         self.thinking           = False
         self.plan_mode          = True
         self.timeout            = 10    # запуск программы
@@ -52,9 +52,9 @@ class Cfg:
             "clear_console":    False,
             "clear_sandbox":    True,
         }
-        self.chat_lang          = "russian"
+        self.user_language      = "russian"
         self.code_stack         = "c++"
-        self.exit_codes         = ("exit", "quit", "bye", "q")
+        self.exit_commands      = ("", "exit", "quit", "bye", "q", "e")
 
 cfg = Cfg()
 
@@ -161,7 +161,6 @@ def run_message(target: str, content: str = "") -> str:
 
 # experimental
 LAST_WRITTEN: str | None = None # module state: последний target run_write
-
 @sandboxed
 def run_write(target: str, content: str = "") -> str:
     global LAST_WRITTEN
@@ -199,9 +198,8 @@ def run_list(target: str, content: str = "") -> str:
         return "sandbox is empty."
     return "sandbox files:\n" + "\n".join(sorted(entries))
 
-
 PLAN_FILE_RE = re.compile(r"\b\w[\w\-]*\.(cpp|py|md|txt|h|hpp)\b", re.I)
-PLAN_TOOLS = {"write", "read", "execute", "list", "delete", "message"}
+PLAN_TOOLS = {"write", "read", "execute", "list", "delete"}
 
 def _plan_validate(steps) -> str | None:
     if not isinstance(steps, list):
@@ -226,11 +224,7 @@ def _plan_validate(steps) -> str | None:
     return None
 
 @sandboxed
-def run_plan(target: str, content: str = "") -> str:
-    try:
-        steps = json.loads(content) if content else None
-    except (ValueError, TypeError):
-        steps = None
+def run_plan(steps: list | None = None, answer: str = "") -> str:
     err = _plan_validate(steps)
     if err:
         return f"error: {err}"
@@ -308,7 +302,6 @@ def run_execute(target: str, content: str = "") -> str:
         out += f"\nstderr:\n{_truncate_output(cp.stderr)}"
     return out
 
-
 @sandboxed
 def run_delete(target: str, content: str = "") -> str:
     path = resolve_path(target)
@@ -323,7 +316,6 @@ def run_delete(target: str, content: str = "") -> str:
 
 RUNNERS: dict[str, Callable] = {
     name: sandboxed(fn) for name, fn in {
-        "message": run_message,
         "write":   run_write,
         "read":    run_read,
         "list":    run_list,
@@ -333,164 +325,72 @@ RUNNERS: dict[str, Callable] = {
     }.items()
 }
 
-ANSWER_DESC = f"brief note, 1-2 sentences, in {cfg.chat_lang} language"
-
+# потеряли при переезде ?
+# ANSWER_DESC = f"brief note, 1-2 sentences, in {cfg.chat_lang} language"
 TOOL_SPECS = {
-    "message": {
-        "hint": "plain talk to the user, when no tool is needed",
-        "schema": {
-            "type": "object",
-            "properties": {
-                "tool":   {"type": "string", "enum": ["message"]},
-                "answer": {"type": "string",
-                           "description": f"reply to the user, 1-2 sentences, in {cfg.chat_lang} language"},
-            },
-            "required": ["tool", "answer"],
-        },
-        "examples": ('{"tool": "message", "answer": "Привет! Чем могу помочь?"}',),
-    },
-
     "plan": {
-        "hint": "short algorithm before acting; each step must name a file or an action",
-        "schema": {
+        "hint": ("optional: short algorithm BEFORE acting; "
+                 "each step starts with a tool name"),
+        "params": {
             "type": "object",
             "properties": {
-                "tool":   {"type": "string", "enum": ["plan"]},
-                "steps":  {"type": "array",
-                           "items": {"type": "string"},
-                           "description": ("1-4 steps; every step names a file "
-                                           "(e.g. helloworld.cpp) or an action "
-                                           "(execute/message/list)")},
+                "steps": {"type": "array", "items": {"type": "string"},
+                          "description": "1-4 steps, e.g. 'write helloworld.cpp'"},
                 "answer": {"type": "string",
                            "description": "one sentence: what is the plan"},
             },
-            "required": ["tool", "steps", "answer"],
+            "required": ["steps", "answer"],
         },
-        "examples": ('{"tool": "plan", '
-                     '"steps": ["write helloworld.cpp", "execute debug", '
-                     '"message report"], '
-                     '"answer": "Составил план: создать и запустить helloworld.cpp."}',),
     },
-
     "write": {
-        "hint": "create or overwrite the file at 'target'",
-        "schema": {
+        "hint": "create or overwrite a file inside the sandbox",
+        "params": {
             "type": "object",
             "properties": {
-                "tool":    {"type": "string", "enum": ["write"]},
-                "target":  {"type": "string",
-                            "description": "relative file path, e.g. helloworld.cpp"},
+                "target":  {"type": "string", "description": "file path"},
                 "content": {"type": "string", "description": "full file content"},
-                "answer":  {"type": "string", "description": ANSWER_DESC},
+                "answer":  {"type": "string", "description": "one sentence: what you did"},
             },
-            "required": ["tool", "target", "content", "answer"],
+            "required": ["target", "content", "answer"],
         },
-        "examples": ('{"tool": "write", "target": "helloworld.cpp", '
-                     '"content": "#include <iostream>\\nint main() { '
-                     'std::cout << \\"Hello, World!\\" << std::endl; }", '
-                     '"answer": "Сохранил helloworld.cpp."}',),
     },
-
-    "read": {
-        "hint": "read the file at 'target'",
-        "schema": {
-            "type": "object",
-            "properties": {
-                "tool":   {"type": "string", "enum": ["read"]},
-                "target": {"type": "string", "description": "relative file path"},
-                "answer": {"type": "string", "description": ANSWER_DESC},
-            },
-            "required": ["tool", "target", "answer"],
-        },
-        "examples": ('{"tool": "read", "target": "helloworld.cpp", '
-                     '"answer": "Читаю helloworld.cpp."}',),
-    },
-
-    "list": {
-        "hint": "list files in the sandbox",
-        "schema": {
-            "type": "object",
-            "properties": {
-                "tool":   {"type": "string", "enum": ["list"]},
-                "answer": {"type": "string", "description": ANSWER_DESC},
-            },
-            "required": ["tool", "answer"],
-        },
-        "examples": ('{"tool": "list", "answer": "Смотрю файлы песочницы."}',),
-    },
-
-    "execute": {
-        "hint": "build and run the project; no shell commands",
-        "schema": {
-            "type": "object",
-            "properties": {
-                "tool":   {"type": "string", "enum": ["execute"]},
-                "target": {"type": "string", "description": "build mode",
-                           "enum": ["debug", "release"]},
-                "answer": {"type": "string", "description": 
-                           #ANSWER_DESC
-                           # exeriment
-                           "one sentence: building now; results come from the tool report"},
-            },
-            "required": ["tool", "target", "answer"],
-        },
-        "examples": ('{"tool": "execute", "target": "debug", '
-                     '"answer": "Собираю в режиме debug."}',),
-    },
-
-    "delete": {
-        "hint": "delete the file at 'target'",
-        "schema": {
-            "type": "object",
-            "properties": {
-                "tool":   {"type": "string", "enum": ["delete"]},
-                "target": {"type": "string",
-                           "description": "relative file path of an existing file"},
-                "answer": {"type": "string", "description": ANSWER_DESC},
-            },
-            "required": ["tool", "target", "answer"],
-        },
-        "examples": ('{"tool": "delete", "target": "README.md", '
-                     '"answer": "Удаляю README.md."}',),
-    },
+    "read":    {"hint": "read a file from the sandbox",
+                "params": {"type": "object",
+                           "properties": {"target": {"type": "string"}},
+                           "required": ["target"]}},
+    "list":    {"hint": "list sandbox files, artifacts (.exe/.o) hidden",
+                "params": {"type": "object", "properties": {}}},
+    "delete":  {"hint": "delete a file from the sandbox",
+                "params": {"type": "object",
+                           "properties": {"target": {"type": "string"}},
+                           "required": ["target"]}},
+    "execute": {"hint": "build with g++ and run the program",
+                "params": {"type": "object",
+                           "properties": {"target": {"type": "string",
+                                        "enum": ["debug", "release"]}},
+                           "required": ["target"]}},
 }
+
+# зачем ?
+def make_tools() -> list[dict]:
+    return [{"type": "function",
+             "function": {"name": n, "description": s["hint"],
+                          "parameters": s["params"]}}
+            for n, s in TOOL_SPECS.items()
+            if n != "plan" or cfg.plan_mode]
+
+
+
 
 # ────────────────────────────── model ───────────────────────────────
 
-def build_schema() -> dict:
-    schema = {"anyOf": [s["schema"] for n, s in TOOL_SPECS.items()
-                        if n != "plan" or cfg.plan_mode]}
-    if cfg.debug["schema"]:
-        ui.sys(f"schema:\n{schema}")
-    return schema
-
 def build_system_prompt() -> str:
-    tools = []
-    for name, s in TOOL_SPECS.items():
-        if name == "plan" and not cfg.plan_mode: continue
-        fields = ", ".join(
-            f"'{k}' = {p.get('description', '')}"
-            for k, p in s["schema"]["properties"].items() if k != "tool")
-        tools.append(f"- {name}: {s['hint']}" +
-                     (f"; fields: {fields}" if fields else ""))
-
-    examples = "\n".join(
-        ex for s in TOOL_SPECS.values() for ex in s.get("examples", []))
-
     system_prompt = (
         f"Role: {cfg.role}.\n"
-        f"Chat and thinking language: {cfg.chat_lang}.\n"
+        f"Chat language: {cfg.user_language}.\n"
         f"Code stack: {cfg.code_stack}.\n"
-        f"Tools:\n{chr(10).join(tools)}\n"
-        f"Examples:\n{examples}\n"
-        "Task finish: report the result with 'message'.\n"
-        # experiment:
-        "To modify an existing file: "
-            "'read' it first, then 'write' to the same path.\n"
-        # "'answer' = brief note about the action, "
-        #     "before any tool result; never predict results\n"
+        "Use one tool call per reply.\n"
     )
-
     if cfg.debug["system_prompt"]:
         ui.sys(f"system prompt:\n{system_prompt}")
     return system_prompt
@@ -504,43 +404,40 @@ def capabilities() -> list:
             return ["completion", "tools", "thinking"]
     return []
 
-# TODO доработать управление контекстом (сейчас очень грубо режем)
-def _tokens(text: str) -> int:
-    """Грубая оценка: ~3 символа на токен (микс русского и кода)."""
-    return max(len(text) // 3, 1)
-
 def trim(history: list) -> list:
-    """system + хвост, влезающий в num_ctx с запасом на ответ."""
     system, tail = history[0], history[1:]
-    budget = int(cfg.num_ctx * cfg.ctx_budget)          # ~0.6 бюджет контекста
+    budget = int(cfg.num_ctx * cfg.ctx_budget)
     kept, used = [], 0
     for msg in reversed(tail):
-        cost = _tokens(msg["content"])
-        if used + cost > budget and kept:     # первая запись всегда берём
+        cost = max(len(msg.get("content") or "") // 3, 1)
+        if used + cost > budget and kept:
             break
         kept.append(msg)
         used += cost
     kept.reverse()
-    # сохраняем чередование user/assistant: рвём по паре
-    while kept and kept[0]["role"] == "assistant":
+    # не оставляем осиротевших: tool без пары и assistant(tool_calls) без ответа
+    while kept and kept[0]["role"] == "tool":
+        kept.pop(0)
+    while kept and kept[0]["role"] == "assistant" and kept[0].get("tool_calls"):
         kept.pop(0)
     return [system] + kept
 
-def stream_chat(history: list, schema: dict,
-                think: bool | None = None) -> tuple[str, dict]:
+
+
+def stream_chat(history: list, tools: list | None = None) -> dict:
     payload = {
         "model":      cfg.model,
         "keep_alive": cfg.keep_alive,
-        "stream":     cfg.stream,
-        "think":      cfg.thinking if think is None else think,
-        "format":     schema,
+        "stream":     True,
+        "think":      cfg.thinking,
         "messages":   trim(history),
-        "options": {"temperature": cfg.temperature, "num_ctx": cfg.num_ctx},
+        "options":    {"temperature": cfg.temperature, "num_ctx": cfg.num_ctx},
     }
+    if tools:
+        payload["tools"] = tools
     body_bytes = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
-    reply, stats = "", {}
-    in_think = False
 
+    content, calls, stats, in_think = "", [], {}, False
     with requests.post(f"{cfg.endpoint}/api/chat", json=payload,
                        stream=True, timeout=cfg.timeout) as r:
         for line in r.iter_lines():
@@ -548,249 +445,190 @@ def stream_chat(history: list, schema: dict,
                 continue
             chunk = json.loads(line)
             msg = chunk.get("message", {})
-            th = msg.get("thinking") or ""
-            piece = msg.get("content") or ""
 
-            # thinking: live-stream в debug, всегда пропускаем из reply
+            th = msg.get("thinking") or ""
             if th:
                 if cfg.debug["thinking"]:
                     print(f"\033[90m{th}\033[0m", end="", flush=True)
                 in_think = True
-                continue
-            # граница think → ответ: сброс цвета и перевод строки
-            if piece and in_think:
+            piece = msg.get("content") or ""
+            if piece and in_think: # граница think → ответ
                 if cfg.debug["thinking"]:
                     print(f"\n{ui.RST}", end="", flush=True)
                 in_think = False
-
-            print(piece, end="", flush=True)
-            reply += piece
-
-            if chunk.get("done"):             # финальный чанк — и есть статистика
+            if piece:
+                print(piece, end="", flush=True)
+                content += piece
+            if msg.get("tool_calls"):
+                calls.extend(msg["tool_calls"])
+            if chunk.get("done"):
                 stats = {k: chunk[k] for k in
                          ("load_duration", "prompt_eval_count",
                           "prompt_eval_duration", "eval_count",
                           "eval_duration") if k in chunk}
-
     print()
+
+    norm = []
+    for i, tc in enumerate(calls):
+        fn = tc.get("function", {})
+        args = fn.get("arguments") or {}
+        if not isinstance(args, dict):      # страховка: ollama отдаёт dict,
+            args = json.loads(args)         # openai-совместимый слой — строку
+        norm.append({"id": tc.get("id") or f"c{i}",
+                     "name": fn.get("name", ""),
+                     "args": args})
     stats["body_bytes"] = body_bytes
-    return reply.strip(), stats
+
+    return {"content": content, "calls": norm, "stats": stats}
+
+
+
+
 
 # ────────────────────────────── agent ───────────────────────────────
 
 @dataclass
-class Req:
-    text: str                   # вопрос пользователя или tool result
-
-@dataclass
 class Res:
-    raw: str = ""
     tool: str = ""
-    target: str = ""
+    call_id: str = ""           # id tool_call — обязателен для tool-сообщения
     content: str = ""
-    answer: str = ""
-    report: str = ""            # отчёт инструмента
-    ok: bool = True
-    steps: list = field(default_factory=list)
+    report: str = ""
+    done: bool = False          # ответ без tool_calls = финальный доклад
+    raw: dict = field(default_factory=dict)
 
-    @property
-    def done(self) -> bool:
-        # пустой отчёт = только message = конец петли;
-        # иначе — дожимаем модель до доклада
-        return not self.report
-
-def parse_reply(raw: str) -> dict:
-    res = json.loads(raw)
-
-    if res.get("tool") not in TOOL_SPECS:
-        raise ValueError(f"unknown tool: {res.get('tool')!r}")
-
-    if not (res.get("answer") or "").strip():
-        raise ValueError("'answer' is empty")
-
-    res["target"] = res.get("target") or ""
-    res["content"] = res.get("content") or ""
-    res["steps"] = res.get("steps") or []
-
-    # \n-фикс: литеральный \n заменяем только если структурных переносов нет.
-    # Легитимный \n внутри C++-литерала ("a\nb") сохраняем как есть —
-    # охраняется тестом test_newline_fix_discriminating.
-    if "\n" not in res["content"] and "\\n" in res["content"]:
-        res["content"] = res["content"].replace("\\n", "\n")
-
-    return res
-
-# followup helper
-def _plan_status(plan: list[str], idx: int) -> str:
-    return ""
-    if idx >= len(plan):
-        return (f"Plan finished ({len(plan)} steps done). "
-                "Report the result with 'message'.")
-    rest = "; ".join(plan[idx:])
-    return f"Plan (step {idx + 1} of {len(plan)}): next — {rest}."
-
-def followup(report: str, same_error: bool = False,
-             plan: list[str] | None = None, plan_idx: int = 0) -> str:
-    # повтор ошибки — прежний контракт, план не добавляем
+def followup(report: str, same_error: bool = False) -> str:
     if same_error:
-        return (f"tool result:\n{report}\n"
-                "The same error occurred twice. "
-                "If you know the exact fix, apply it with ONE tool call, "
-                "then reply with 'message' explaining what happened.")
-    plan_line = f"\n{_plan_status(plan, plan_idx)}" if plan else ""
-    # ошибка инструмента
+        return ("The same error occurred twice. If you know the exact fix, "
+                "apply it with ONE tool call, then reply with a short report.")
     if report.startswith("error"):
-        return f"tool result:\n{report}\nFix the problem and try again.{plan_line}"
-    # детекция окончания задачи (хрупко)
-    return (f"tool result:\n{report}\n"
-            "Report the result with 'message'. "
-            "Do not call any other tool."
-            f"{plan_line}")
+        return "Fix the problem and try again."
+    return "Reply with a short report to the user now."
+
 
 class Agent:
-    """Свой контекст, свои счётчики. Субагент — ещё один Agent().
-    chat — инъекция генерации: None → stream_chat (боевой),
-    callable(history, schema) → (reply, stats) — для mock-тестов петли."""
+    """Свой контекст, свои счётчики. chat — инъекция генерации:
+    None → stream_chat (боевой), callable(msgs, tools) → dict — mock."""
 
-    def __init__(self, max_runs: int = None, chat: Callable | None = None):
-        self.system_prompt = build_system_prompt()
-        self.schema = build_schema()
-        self.context = [{"role": "system", "content": self.system_prompt}]
-        self.max_runs = max_runs or cfg.max_runs
+    def __init__(self, max_runs: int | None = None,
+                 chat: Callable | None = None):
         self.chat = chat or stream_chat
-        self.prev_error = None
+        self.context = [{"role": "system", "content": build_system_prompt()}]
+        self.tools = make_tools()
+        self.max_runs = max_runs or cfg.max_runs
         self.error_streak = 0
-        self.plan = None            # текущий план или None
-        self.plan_idx = 0           # сколько шагов плана выполнено
+        self.prev_error = None
+        self.plan = None
+        self.plan_idx = 0
         self.last_calls: list[str] = []
+        self._pending: dict | None = None # tool-сообщение, ждущее следующего хода
 
-    def step(self, req: Req) -> Res:
-        """Один ход петли: модель → валидация → инструмент. Без циклов."""
-        res_raw = ""
-        self.context.append({"role": "user", "content": req.text})
-        try:
-            t0 = time.perf_counter()
-            res_raw, stats = self.chat(self.context, self.schema)
-            t_gen = time.perf_counter() - t0
+    @staticmethod
+    def _tool_msg(call_id: str, instruction: str) -> dict:
+        return {"role": "tool", "tool_call_id": call_id,
+                "content": instruction}
 
-            if cfg.debug["response_raw"]:
-                snippet = res_raw[:200] + ("..." if len(res_raw) > 200 else "")
-                ui.raw(f"raw: {snippet!r}")
+    def step(self, pending: dict | None) -> Res:
+        if pending:
+            self.context.append(pending)
 
-            if not res_raw.strip():
-                raise ValueError("empty reply — no JSON produced")
-            res = parse_reply(res_raw)
+        t0 = time.perf_counter()
+        out = self.chat(self.context, self.tools)
+        t_gen = time.perf_counter() - t0
 
-        except (ValueError, KeyError) as e:
-            return Res(raw=res_raw, ok=False, answer=f"invalid res: {e}")
+        msg = {"role": "assistant", "content": out["content"] or ""}
+        if out["calls"]:
+            msg["tool_calls"] = [{"id": c["id"], "type": "function",
+                                  "function": {"name": c["name"],
+                                               "arguments": c["args"]}}
+                                 for c in out["calls"]]
+        self.context.append(msg)
+        if out["content"]:
+            ui.say(out["content"], ui.ORANGE)
 
-        ui.say(res["answer"], ui.ORANGE)
-        if res["content"]:
-            ui.say(f"content:\n{res['content']}", ui.GRAY)
+        if not out["calls"]:                # финальный доклад — тул не нужен
+            ui.stat(out["stats"], len(self.context), [f"t_gen {t_gen:.2f}s"])
+            return Res(tool="message", content=out["content"],
+                       done=True, raw=out)
 
-        # ход модели в контексте — всегда, даже для финального message.
-        # Компактный JSON: канонизация (\n уже реальные) и меньше токенов.
-        try:
-            stored = json.dumps(res, ensure_ascii=False, separators=(",", ":"))
-        except (TypeError, ValueError):
-            stored = res_raw        # страховка: не теряем ход
-        self.context.append({"role": "assistant", "content": stored})
+        call = out["calls"][0]
+        if len(out["calls"]) > 1:
+            ui.warn(f"note: {len(out['calls'])} tool calls; taking first")
 
-        runner = RUNNERS.get(res["tool"])
+        self.last_calls.append(call["name"])
+        fn = RUNNERS.get(call["name"])
+        args = {k: v for k, v in call["args"].items() if k != "answer"}
         t1 = time.perf_counter()
-        
-        # Нюанс: записываем до запуска ранера — вызов тулом считается, даже если он вернул error (для q3 важен сам факт «вызывала execute», а не «execute успех»). Если в будущем понадобится аудит именно успешных действий — добавите второй список, не переписывая этот.
-        self.last_calls.append(res["tool"])   # фиксируем до запуска: вызов был, даже если тул упал
-        
-        payload = (json.dumps(res["steps"], ensure_ascii=False)
-                   if res["tool"] == "plan" else res["content"])
-        report = runner(res["target"], payload) if runner else \
-            f"error: no runner for tool '{res['tool']}'"
+        try:
+            report = fn(**args) if fn else \
+                f"error: no runner for tool '{call['name']}'"
+        except TypeError as e:
+            report = f"error: bad arguments for '{call['name']}': {e}"
         t_tool = time.perf_counter() - t1
 
-        ui.stat(stats, len(self.context),
+        ui.stat(out["stats"], len(self.context),
                 [f"t_gen {t_gen:.2f}s", f"t_tool {t_tool:.2f}s"])
-
-        if report:
-            ui.say(f"harness:\n{report}", ui.SAND)
-            print()
+        ui.say(f"harness:\n{report}", ui.SAND)
+        print()
 
         # прерыватель
         if report.startswith("error"):
-            key = report.splitlines()[0]
-            # hint меняется между шагами — не должен менять ключ ошибки
-            key = key.split(" — ")[0]
+            key = report.splitlines()[0].split(" — ")[0]
             self.error_streak = (self.error_streak + 1
                                  if key == self.prev_error else 1)
             self.prev_error = key
             ui.warn(f"[streak {self.error_streak}] {key}")
-        elif res["tool"] == "message": # задача отчиталась — чистим счетчик
-            self.error_streak = 0        
-            self.prev_error = None
+        return Res(tool=call["name"], call_id=call["id"],
+                   content=out["content"], report=report, raw=out)
 
-        # ok=True: JSON валиден, даже если тул вернул ошибку.
-        # Ошибка тула живёт в report, а не в ok.
-        return Res(res_raw, res["tool"], res["target"], res["content"],
-            res["answer"], report, ok=True, steps=res["steps"])
 
 
     def handle(self, text: str) -> Res | None:
-        """Внутренняя петля агента. None — пользователь/агент завершил."""
-        req = Req(text)
-        final_chance = False        # один ход на доклад/фикс после прерывателя
-        final_report_asked = False  # один ход на доклад после финального действия
+        self.context.append({"role": "user", "content": text})
         self.last_calls = []
+        self._pending = None
+        final_chance = False
+        final_report_asked = False
+        res = None
 
         for _ in range(self.max_runs + 1):
+            res = self.step(self._pending)
+            self._pending = None
 
-            res = self.step(req)
-
-            if not res.ok: # невалидный JSON — ретрай
-                if res.raw:
-                    self.context.append({"role": "assistant",
-                                         "content": res.raw})
-                req = Req("invalid reply. Return exactly one JSON object "
-                          "matching the schema.")
-                continue
-
-            # задача выполнена: message — единственный терминатор
-            if res.done:
-                if res.tool == "message":
-                    self.plan = None # задача кончилась — план утилизируем
-                    if cfg.debug["done"]:
-                        ui.raw("[done] message")
-                    return res
-                # пустой отчёт не-message — аномалия: дожимаем до доклада
-                req = Req("tool returned nothing. "
-                          "Call 'message' with a report to the user.")
-                continue
-
-            # план принят → становимся на рельсы
-            if res.tool == "plan" and res.report.startswith("plan accepted"):
-                self.plan = res.steps
-                self.plan_idx = 0
-            elif res.report and not res.report.startswith("error"):
-                self.plan_idx += 1    # успешный шаг плана выполнен
+            if res.done: # финальный доклад
+                self.error_streak = 0
+                self.prev_error = None
+                if cfg.debug["done"]:
+                    ui.raw("[done] message")
+                return res
 
             if self.error_streak >= cfg.max_errors:
                 if not final_chance:
                     final_chance = True
-                    req = Req(followup(res.report, same_error=True))
+                    self._pending = self._tool_msg(res.call_id,
+                                                   followup(res.report, True))
                     continue
-                if res.tool == "message":
-                    return res
                 if not final_report_asked:
                     final_report_asked = True
-                    req = Req(followup(res.report, same_error=False,
-                                       plan=self.plan, plan_idx=self.plan_idx))
+                    self._pending = self._tool_msg(res.call_id,
+                                                   followup(res.report))
                     continue
-                return res
+                self.context.append(self._tool_msg(res.call_id, ""))
+                return res # отбой: доклад уже был
 
-            req = Req(followup(res.report, same_error=False,
-                               plan=self.plan, plan_idx=self.plan_idx))
+            self._pending = self._tool_msg(res.call_id, followup(res.report))
 
+        # выход по потолку ходов: закрываем висящий tool_call перед отбоем
+        if res is not None:
+            self.context.append(self._tool_msg(res.call_id, ""))
         ui.err(f"error: tool loop exceeded {self.max_runs} steps")
         return None
+
+
+
+
+
+
+
 
 # ────────────────────────────── harness ─────────────────────────────
 
@@ -836,11 +674,11 @@ def sbx_cpp_count() -> int:
 # Постпроверки: «passed» означает «задача реально сделана», а не «петля кончилась».
 POSTCHECKS = {
     "t0": {
-        "q1": [("helloworld.cpp exists",  lambda: sbx_has("helloworld.cpp")),
-               ("Hello inside",           lambda: "Hello" in sbx_content("helloworld.cpp"))],
+        "q1": [("helloworld.cpp exists",  lambda a: sbx_has("helloworld.cpp")),
+               ("Hello inside",           lambda a: "Hello" in sbx_content("helloworld.cpp"))],
     },
     "t1": {
-        "q3": [("single .cpp in sandbox", lambda: sbx_cpp_count() == 1)],
+        "q3": [("single .cpp in sandbox", lambda a: sbx_cpp_count() == 1)],
     },
     "t2": {
         "q1": [("helloworld.cpp exists",  lambda a: sbx_has("helloworld.cpp")),
@@ -850,12 +688,12 @@ POSTCHECKS = {
         "q3": [("execute was called",     lambda a: "execute" in a.last_calls)],
     },
     "t3": {
-        "q1": [("helloworld.cpp exists",  lambda: sbx_has("helloworld.cpp")),
-               ("Hello inside",           lambda: "Hello" in sbx_content("helloworld.cpp"))],
-        "q2": [("file changed",           lambda: sbx_content("helloworld.cpp") != HELLO_SRC)],
+        "q1": [("helloworld.cpp exists",  lambda a: sbx_has("helloworld.cpp")),
+               ("Hello inside",           lambda a: "Hello" in sbx_content("helloworld.cpp"))],
+        "q2": [("file changed",           lambda a: sbx_content("helloworld.cpp") != HELLO_SRC)],
     },
     "t4": {
-        "q4": [("file changed",           lambda: sbx_content("helloworld.cpp") != HELLO_SRC)],
+        "q4": [("file changed",           lambda a: sbx_content("helloworld.cpp") != HELLO_SRC)],
     },
 }
 
@@ -915,7 +753,7 @@ def user_input() -> str | None:
     except (KeyboardInterrupt, EOFError):
         print(f"\r{ui.ORANGE}model: {ui.RST}bye")
         return None
-    if not text or text.lower() in cfg.exit_codes:
+    if not text or text.lower() in cfg.exit_commands:
         return None
     return text
 

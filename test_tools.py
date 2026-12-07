@@ -2,6 +2,8 @@ import os
 import shutil
 import json
 
+from types import SimpleNamespace
+
 import main
 
 def fresh_sandbox():
@@ -49,84 +51,61 @@ def test_pick_entry_and_execute():
     r = main.run_execute("debug")
     assert "build ok" in r, r
 
-def test_newline_fix_discriminating():
-    # Структурный перенос уже реальный, \n внутри строки C++ — легитимный:
-    # правильный код НЕ трогает его (старый безусловный фикс ломал строку).
-    raw = ('{"tool":"write","target":"a.cpp",'
-           '"content":"#include <iostream>\\nint main() { '
-           'std::cout << \\"a\\\\nb\\"; }",'
-           '"answer":"ok"}')
-    c = main.parse_reply(raw)["content"]
-    assert "#include <iostream>\n" in c, repr(c)   # структурный перенос жив
-    assert 'cout << "a\\nb";' in c, repr(c)        # литерал \n уцелел
-
 def test_plan_validation():
     main.clear_sandbox()
     # валидный план принимается
-    r = main.run_plan("", json.dumps(["write helloworld.cpp",
-                                   "execute debug", "message report"]))
-    assert r == "plan accepted (3 steps)", r
-    # пустой и кривой контент
-    for bad in ("", "not json", json.dumps("single string"),
-                json.dumps([]), json.dumps(["a"] * 5)):
-        assert main.run_plan("", bad).startswith("error:"), bad
-    # декоративный план без имён/действий — отвергнут
-    r = main.run_plan("", json.dumps(["do something great", "finish the task"]))
-    assert "does not name a file" in r, r
+    r = main.run_plan(steps=["write helloworld.cpp", "execute debug"])
+    assert r == "plan accepted (2 steps)", r
+    # кривые входы
+    for bad, why in (([], "empty"), (["a"] * 5, "too many"),
+                     ("not a list", "wrong type"), (None, "None")):
+        assert main.run_plan(steps=bad).startswith("error:"), why
+    # декоративный план — отвергнут с диагнозом
+    r = main.run_plan(steps=["do something great", "finish the task"])
+    assert "must start with a tool name" in r, r
+    # сигнатура execute — только debug/release
+    assert "'execute' takes 'debug' or 'release'" in \
+        main.run_plan(steps=["execute build"]), "execute arg"
+    # write без имени файла
+    assert "must name a file" in main.run_plan(steps=["write"]), "write file"
+
+
+def _resp(content="", calls=()):
+    tc = [SimpleNamespace(id=f"c{i}",
+                          function=SimpleNamespace(name=n,
+                                                   arguments=json.dumps(a)))
+          for i, (n, a) in enumerate(calls)]
+    return {"content": content,
+            "calls": [{"id": c.id, "name": c.function.name,
+                       "args": json.loads(c.function.arguments)}
+                      for c in tc],
+            "stats": {}}
+
 
 def test_plan_loop_mock():
-    """FakeChat: план → write → execute → message. Проверяет трекинг шагов
-    и статус плана в followup — без реальной модели."""
+    """Новый транспорт: план → write → execute → финальный доклад (без тула
+    message). Проверяет last_calls и закрытость tool_call_id."""
     main.clear_sandbox()
-    user_msgs = []
-    def fake_chat(history, schema):
-        if history[-1]["role"] == "user":
-            user_msgs.append(history[-1]["content"])
-        n = len(user_msgs)
-        if n == 1:
-            return ('{"tool":"plan","steps":["write helloworld.cpp",'
-                    '"execute debug","message report"],'
-                    '"answer":"План готов."}', {})
-        if n == 2:
-            return ('{"tool":"write","target":"helloworld.cpp","content":'
-                    '"#include <iostream>\\nint main() { std::cout << '
-                    '\\"Hello, World!\\" << std::endl; }",'
-                    '"answer":"Сохранил."}', {})
-        if n == 3:
-            return ('{"tool":"execute","target":"debug",'
-                    '"answer":"Собираю."}', {})
-        return '{"tool":"message","answer":"Готово: Hello, World!"}', {}
-
-    agent = main.Agent(chat=fake_chat)
+    seq = [
+        _resp(calls=[("plan", {"steps": ["write helloworld.cpp",
+                                         "execute debug"],
+                               "answer": "План."})]),
+        _resp(calls=[("write", {"target": "helloworld.cpp",
+                                "content": "int main(){}",
+                                "answer": "Сохранил."})]),
+        _resp(calls=[("execute", {"target": "debug"})]),
+        _resp(content="Готово: Hello, World!"),
+    ]
+    agent = main.Agent(chat=lambda msgs, tools: seq.pop(0))
     res = agent.handle("make helloworld.cpp and run")
-    assert res is not None and res.tool == "message", res
+
+    assert res.tool == "message" and res.done, res
     assert main.sbx_has("helloworld.cpp")
-    assert "step 2 of 3" in user_msgs[2], user_msgs[2]      # после write
-    assert "step 3 of 3" in user_msgs[3], user_msgs[3]      # после execute
-    assert "message report" in user_msgs[3], user_msgs[3]   # следующий шаг назван
-
-    # сценарий 2: план из двух шагов без message → после execute «Plan finished»
-    main.clear_sandbox()
-    user_msgs.clear()
-    def fake_chat2(history, schema):
-        if history[-1]["role"] == "user":
-            user_msgs.append(history[-1]["content"])
-        n = len(user_msgs)
-        if n == 1:
-            return ('{"tool":"plan","steps":["write helloworld.cpp",'
-                    '"execute debug"],"answer":"План короткий."}', {})
-        if n == 2:
-            return ('{"tool":"write","target":"helloworld.cpp","content":'
-                    '"int main(){}","answer":"Сохранил."}', {})
-        if n == 3:
-            return ('{"tool":"execute","target":"debug",'
-                    '"answer":"Собираю."}', {})
-        return '{"tool":"message","answer":"Готово."}', {}
-
-    agent2 = main.Agent(chat=fake_chat2)
-    res2 = agent2.handle("make helloworld.cpp and run")
-    assert res2 is not None and res2.tool == "message", res2
-    assert "Plan finished" in user_msgs[3], user_msgs[3]    # после execute
+    assert agent.last_calls == ["plan", "write", "execute"], agent.last_calls
+    # каждый tool_call закрыт tool-сообщением — контракт API соблюдён
+    tool_msgs = [m for m in agent.context if m["role"] == "tool"]
+    assert len(tool_msgs) == 3, tool_msgs
+    assert all(m["tool_call_id"] for m in tool_msgs), tool_msgs
 
 
 ALL_TESTS = [
@@ -135,7 +114,6 @@ ALL_TESTS = [
     test_absolute_path_behavior,
     test_list_hides_artifacts,
     test_pick_entry_and_execute,
-    test_newline_fix_discriminating,
     test_plan_validation,
     test_plan_loop_mock
 ]
