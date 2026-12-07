@@ -184,7 +184,7 @@ def run_read(target: str) -> str:
         return f"file: {path}\n{f.read()}"
 
 @sandboxed
-def run_list(target: str) -> str:
+def run_list(target: str = "") -> str:
     entries = []
     for root, dirs, files in os.walk(cfg.home):
         dirs[:] = [d for d in dirs if d not in (".git", "__pycache__")]
@@ -337,10 +337,8 @@ TOOL_SPECS = {
             "properties": {
                 "steps": {"type": "array", "items": {"type": "string"},
                           "description": "1-4 steps, e.g. 'write helloworld.cpp'"},
-                "answer": {"type": "string",
-                           "description": "one sentence: what is the plan"},
             },
-            "required": ["steps", "answer"],
+            "required": ["steps"],
         },
     },
     "write": {
@@ -350,9 +348,8 @@ TOOL_SPECS = {
             "properties": {
                 "target":  {"type": "string", "description": "file path"},
                 "content": {"type": "string", "description": "full file content"},
-                "answer":  {"type": "string", "description": "one sentence: what you did"},
             },
-            "required": ["target", "content", "answer"],
+            "required": ["target", "content"],
         },
     },
     "read":    {"hint": "read a file from the sandbox",
@@ -391,6 +388,8 @@ def build_system_prompt() -> str:
         f"Chat language: {cfg.user_language}.\n"
         f"Code stack: {cfg.code_stack}.\n"
         "Use one tool call per reply.\n"
+        "Before a tool call, write at most 1-2 short sentences.\n"
+        f"Final report: 1-2 sentences in {cfg.user_language}.\n"
     )
     if cfg.debug["system_prompt"]:
         ui.sys(f"system prompt:\n{system_prompt}")
