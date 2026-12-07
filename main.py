@@ -175,7 +175,7 @@ def run_write(target: str, content: str = "") -> str:
     return (f"saved: {path} ({os.path.getsize(path)} B)" + hint)
 
 @sandboxed
-def run_read(target: str, content: str = "") -> str:
+def run_read(target: str) -> str:
     path = resolve_path(target)
     if not os.path.isfile(path):
         return (f"error: file not found: {path}. "
@@ -184,7 +184,7 @@ def run_read(target: str, content: str = "") -> str:
         return f"file: {path}\n{f.read()}"
 
 @sandboxed
-def run_list(target: str, content: str = "") -> str:
+def run_list(target: str) -> str:
     entries = []
     for root, dirs, files in os.walk(cfg.home):
         dirs[:] = [d for d in dirs if d not in (".git", "__pycache__")]
@@ -228,7 +228,8 @@ def run_plan(steps: list | None = None, answer: str = "") -> str:
     err = _plan_validate(steps)
     if err:
         return f"error: {err}"
-    return f"plan accepted ({len(steps)} steps)"
+    return f"plan accepted ({len(steps)} step{'s' if len(steps) != 1 else ''})"
+
 
 # run_execute helper
 def _pick_entry() -> tuple[str | None, str]:
@@ -303,7 +304,7 @@ def run_execute(target: str, content: str = "") -> str:
     return out
 
 @sandboxed
-def run_delete(target: str, content: str = "") -> str:
+def run_delete(target: str) -> str:
     path = resolve_path(target)
     if os.path.isdir(path):
         return (f"error: '{target}' is a directory — "
@@ -440,6 +441,7 @@ def stream_chat(history: list, tools: list | None = None) -> dict:
     content, calls, stats, in_think = "", [], {}, False
     with requests.post(f"{cfg.endpoint}/api/chat", json=payload,
                        stream=True, timeout=cfg.timeout) as r:
+        
         for line in r.iter_lines():
             if not line:
                 continue
@@ -496,6 +498,7 @@ class Res:
     done: bool = False          # ответ без tool_calls = финальный доклад
     raw: dict = field(default_factory=dict)
 
+
 def followup(report: str, same_error: bool = False) -> str:
     if same_error:
         return ("The same error occurred twice. If you know the exact fix, "
@@ -523,9 +526,13 @@ class Agent:
         self._pending: dict | None = None # tool-сообщение, ждущее следующего хода
 
     @staticmethod
-    def _tool_msg(call_id: str, instruction: str) -> dict:
+    def _tool_msg(call_id: str, report: str, instruction: str) -> dict:
+        content = report
+        if instruction:
+            content = (f"{report}\n[harness]: {instruction}"
+                       if report else f"[harness]: {instruction}")
         return {"role": "tool", "tool_call_id": call_id,
-                "content": instruction}
+                "content": content}
 
     def step(self, pending: dict | None) -> Res:
         if pending:
@@ -542,8 +549,8 @@ class Agent:
                                                "arguments": c["args"]}}
                                  for c in out["calls"]]
         self.context.append(msg)
-        if out["content"]:
-            ui.say(out["content"], ui.ORANGE)
+        # if out["content"]:
+        #     ui.say(out["content"], ui.ORANGE)
 
         if not out["calls"]:                # финальный доклад — тул не нужен
             ui.stat(out["stats"], len(self.context), [f"t_gen {t_gen:.2f}s"])
@@ -567,7 +574,7 @@ class Agent:
 
         ui.stat(out["stats"], len(self.context),
                 [f"t_gen {t_gen:.2f}s", f"t_tool {t_tool:.2f}s"])
-        ui.say(f"harness:\n{report}", ui.SAND)
+        ui.say(f"\n[harness]: {report}\n", ui.SAND)
         print()
 
         # прерыватель
@@ -577,6 +584,10 @@ class Agent:
                                  if key == self.prev_error else 1)
             self.prev_error = key
             ui.warn(f"[streak {self.error_streak}] {key}")
+        else:
+            self.error_streak = 0          # успех прерывает серию
+            self.prev_error = None
+
         return Res(tool=call["name"], call_id=call["id"],
                    content=out["content"], report=report, raw=out)
 
@@ -604,22 +615,26 @@ class Agent:
             if self.error_streak >= cfg.max_errors:
                 if not final_chance:
                     final_chance = True
-                    self._pending = self._tool_msg(res.call_id,
-                                                   followup(res.report, True))
+                    self._pending = self._tool_msg(
+                        res.call_id, res.report, followup(res.report, True))
                     continue
                 if not final_report_asked:
                     final_report_asked = True
-                    self._pending = self._tool_msg(res.call_id,
-                                                   followup(res.report))
+                    self._pending = self._tool_msg(
+                        res.call_id, res.report, followup(res.report))
                     continue
                 self.context.append(self._tool_msg(res.call_id, ""))
                 return res # отбой: доклад уже был
 
-            self._pending = self._tool_msg(res.call_id, followup(res.report))
+            self._pending = self._tool_msg(
+                res.call_id, res.report, followup(res.report))
 
         # выход по потолку ходов: закрываем висящий tool_call перед отбоем
         if res is not None:
-            self.context.append(self._tool_msg(res.call_id, ""))
+            self.context.append(
+                self._tool_msg(res.call_id, res.report, "")
+            )
+
         ui.err(f"error: tool loop exceeded {self.max_runs} steps")
         return None
 
@@ -749,7 +764,7 @@ def init():
 
 def user_input() -> str | None:
     try:
-        text = shortcuts(input(f"{ui.GREEN}{cfg.user_tag}").strip())
+        text = shortcuts(input(f"{ui.GREEN}{cfg.user_tag} ").strip())
     except (KeyboardInterrupt, EOFError):
         print(f"\r{ui.ORANGE}model: {ui.RST}bye")
         return None
