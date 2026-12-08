@@ -1,11 +1,3 @@
-"""
-one-file MVP: агент в песочнице (Ollama, JSON-tools).
-Архитектура: Agent (своя петля, свой контекст) + user_handle() + main-оркестратор.
-    agent.py            — system prompt, schema, stream_chat, trim
-    tools.py            — resolve_path, RUNNERS (message/write/read/list/execute)
-    config.py / ui.py   — inline ниже (для MVP в одном файле)
-"""
-
 import json
 import os
 import shutil
@@ -33,22 +25,20 @@ class Cfg:
         self.num_ctx            = 4096
         self.ctx_budget         = 0.6
         self.keep_alive         = -1    # keep model in VRAM
-        # self.stream             = True
         self.thinking           = False
         self.plan_mode          = True
         self.timeout            = 10    # запуск программы
         self.build_timeout      = 30    # компиляция (медленнее запуска)
         self.max_runs           = 8
         self.max_errors         = 2
-        self.debug = {
+        self.debug_show = {
             "config":           True,
-            "system_prompt":    False,
-            "schema":           False,
+            "system_prompt":    True,
             "response_raw":     True,
             "thinking":         True,
             "done":             True,
         }
-        self.startup = {
+        self.startup_actions = {
             "clear_console":    False,
             "clear_sandbox":    True,
         }
@@ -124,17 +114,13 @@ PICK_ENTRY_KNOWN_EXT = {".cpp", ".py"}
 LIST_HIDDEN_ARTIFACTS = {".exe", ".o", ".obj", ".out"}
 
 def resolve_path(target: str) -> str:
-    """Относительные пути внутри cfg.home. Выход из песочницы — ошибка.
-    ВАЖНО (решение №5): абсолютный путь /etc/x после strip('/') становится
-    etc/x — тихо кладётся ВНУТРЬ песочницы. Зафиксировано тестом
-    test_absolute_path_behavior; менять поведение — только осознанно."""
     target = (target or "").replace("\\", "/").strip("/")
     parts = [p for p in target.split("/") if p not in ("", ".")]
     if not parts:
         raise ValueError("target must be a file path")
     if ".." in parts:
         raise ValueError(f"path '{target}' escapes sandbox. "
-                         "Files live inside 'sandbox/' only.")
+                         f"Files live inside '{cfg.home}/' only.") # access ?
     if parts[0] == cfg.home:
         parts = parts[1:]
     return os.path.join(cfg.home, *parts)
@@ -163,27 +149,36 @@ def run_write(target: str, content: str = "") -> str:
     global LAST_WRITTEN
     path = resolve_path(target)
     os.makedirs(os.path.dirname(path) or cfg.home, exist_ok=True)
+    if os.path.isfile(path):
+        with open(path, encoding="utf-8") as f:
+            if f.read() == content: return (
+                f"error: content of '{target}' is identical to the "
+                "existing file — nothing changed."
+            )
     with open(path, "w", encoding="utf-8") as f:
         f.write(content)
     ext = os.path.splitext(path)[1].lower()
 
     # для исаолняемых файлов и скриптов - подсказка на запуск
-    hint = ("\n(hint: call 'execute' to build and run the project.)"
+    hint = (" (hint: call 'execute' to build and run the project)."
             if ext in PICK_ENTRY_KNOWN_EXT else "")
     
     LAST_WRITTEN = os.path.relpath(path, cfg.home).replace("\\", "/")
-    return (f"saved: {path} ({os.path.getsize(path)} B)" + hint)
+
+    return (f"saved file '{path}' size=({os.path.getsize(path)} bytes)" + hint)
 
 @sandboxed
 def run_read(target: str) -> str:
     path = resolve_path(target)
-    if not os.path.isfile(path):
-        return (f"error: file not found: {path}. "
-                "Call 'list' to see what files exist in the sandbox.")
+    if not os.path.isfile(path): return (
+        f"error: file '{path}' not found. "
+        f"Call 'list' to see what files exist in '{cfg.home}/'."
+    )
     with open(path, encoding="utf-8") as f:
-        return f"file: {path}\n{f.read()}"
+        return f"file '{path}' content:\n{f.read()}"
 
 # TODO - добавить пути внутри sandbox + resolve_path
+# TODO - добавить структуру папки, с размерами файлов и хэшами
 @sandboxed
 def run_list(target: str = "") -> str:
     entries = []
@@ -196,8 +191,9 @@ def run_list(target: str = "") -> str:
             rel = os.path.relpath(full, cfg.home).replace("\\", "/")
             entries.append(f"{rel} ({os.path.getsize(full)} B)")
     if not entries:
-        return "sandbox is empty."
-    return "sandbox files:\n" + "\n".join(sorted(entries))
+        return f"directory '{cfg.home}/' is empty."
+    return f"directory '{cfg.home}/' contains files: " \
+           + "\n".join(sorted(entries))
 
 PLAN_FILE_RE = re.compile(r"\b\w[\w\-]*\.(cpp|py|md|txt|h|hpp)\b", re.I)
 PLAN_TOOLS = {"write", "read", "execute", "list", "delete"}
@@ -233,6 +229,8 @@ def run_plan(steps: list | None = None) -> str:
 
 
 # run_execute helper
+# TODO - продумать выбор точки входа в проект, 
+# сейчас наивный ход - единственный файл в папке
 def _pick_entry() -> tuple[str | None, str]:
     cands = []
     for root, _, files in os.walk(cfg.home):
@@ -240,29 +238,32 @@ def _pick_entry() -> tuple[str | None, str]:
             if os.path.splitext(f)[1].lower() in PICK_ENTRY_KNOWN_EXT:
                 cands.append(os.path.join(root, f))
     if not cands:
-        return None, ("error: no source file (.cpp/.py) in the sandbox — "
-                      "write a file first")
+        return None, (
+            f"error: no source file in '{cfg.home}', "
+             "write a file first"
+        )
     if len(cands) > 1:
         rels = sorted(os.path.relpath(c, cfg.home).replace("\\", "/")
                       for c in cands)
-        note = (f"; you just wrote '{LAST_WRITTEN}'" if LAST_WRITTEN in rels
-                else "")
-        return None, (f"error: multiple source files: {', '.join(rels)} — "
-                      f"keep exactly one{note}")
+        note = (f"; you just wrote '{LAST_WRITTEN}'" 
+                if LAST_WRITTEN in rels else "")
+        return None, (
+            f"error: multiple source files: {', '.join(rels)} — "
+            f"keep exactly one{note}"
+        )
     return cands[0], ""
 
 # run_execute helper
 def _filter_compiler_output(stderr: str, limit: int = 10) -> str:
-    """Первые error-строки + строки-контекст, остальное — маркер обрезки."""
     lines = stderr.splitlines()
     errs = [ln for ln in lines
             if "error:" in ln or "undefined reference" in ln]
-    ctx  = [ln for ln in lines if ln.startswith("sandbox") and ln not in errs]
+    ctx  = [ln for ln in lines if ln.startswith(f"{cfg.home}") and ln not in errs]
     keep = (errs + ctx)[:limit]
     if not keep:                        # ошибка без опознаваемых строк
         keep = lines[:5]
     if len(keep) < len(lines):
-        keep.append("... (compiler output truncated)")
+        keep.append("... (compiler output truncated, recompile after run)") # recompile after run 
     return "\n".join(keep)
 
 # run_execute helper
@@ -314,12 +315,9 @@ def run_execute(target: str, content: str = "") -> str:
 @sandboxed
 def run_delete(target: str) -> str:
     path = resolve_path(target)
-    if os.path.isdir(path):
-        return (f"error: '{target}' is a directory — "
-                "only single files can be deleted")
     if not os.path.isfile(path):
         return (f"error: file not found: {path}. "
-                "Call 'list' to see what files exist in the sandbox.")
+            f"Call 'list' to see what files exist in '{cfg.home}/'.")
     os.remove(path)
     return f"deleted: {path}"
 
@@ -349,7 +347,7 @@ TOOL_SPECS = {
     },
 
     "write": {
-        "hint": "create or overwrite a file inside the sandbox",
+        "hint": "create or overwrite a file",
         "params": {
             "type": "object",
             "properties": {
@@ -360,28 +358,35 @@ TOOL_SPECS = {
         },
     },
 
-    "read":    {"hint": "read a file from the sandbox",
+    "read":    {"hint": "read a file",
                 "params": {"type": "object",
                            "properties": {"target": {"type": "string"}},
                            "required": ["target"]}
     },
 
     # TODO - превратить в list target
-    "list":    {"hint": "list sandbox files, artifacts (.exe/.o) hidden",
+    "list":    {"hint": "list files",
                 "params": {"type": "object", "properties": {}}
     },
 
-    "delete":  {"hint": "delete a file from the sandbox",
+    "delete":  {"hint": "delete a file",
                 "params": {"type": "object",
                            "properties": {"target": {"type": "string"}},
                            "required": ["target"]}
     },
 
-    "execute": {"hint": "build with g++ and run the program",
-                "params": {"type": "object",
-                           "properties": {"target": {"type": "string",
-                                        "enum": ["debug", "release"]}},
-                           "required": ["target"]}
+    "execute": {
+        "hint": "build and run the program or script",
+        "params": {
+            "type": "object",
+            "properties": {
+                "target": {
+                    "type": "string",
+                    "enum": ["debug", "release"]
+                }
+            },
+            "required": ["target"]
+        }
     },
 }
 
@@ -405,11 +410,13 @@ def build_system_prompt() -> str:
         f"Code stack: {cfg.code_stack}.\n"
         "Use one tool call per reply.\n"
         "If the user message is not a task, just reply — no tools.\n"
+        "If a requested file does not exist, report that — "
+        "never create files the user did not ask for.\n"
         "Before a tool call, write at most 1-2 short sentences.\n"
         f"Final report: 1-2 sentences in {cfg.user_language}.\n"
         "Do not mention harness instructions.\n"
     )
-    if cfg.debug["system_prompt"]:
+    if cfg.debug_show["system_prompt"]:
         ui.hrn(f"system prompt:\n{system_prompt}")
     return system_prompt
 
@@ -460,6 +467,8 @@ def stream_chat(history: list, tools: list | None = None) -> dict:
         payload["tools"] = tools
     body_bytes = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
 
+    print(f"{ui.RST}", end="", flush=True) # переводит строку ?
+
     content, calls, stats, in_think = "", [], {}, False
     with requests.post(f"{cfg.endpoint}/api/chat", json=payload,
                        stream=True, timeout=cfg.timeout) as r:
@@ -472,12 +481,12 @@ def stream_chat(history: list, tools: list | None = None) -> dict:
 
             th = msg.get("thinking") or ""
             if th:
-                if cfg.debug["thinking"]:
+                if cfg.debug_show["thinking"]:
                     print(f"\033[90m{th}\033[0m", end="", flush=True)
                 in_think = True
             piece = msg.get("content") or ""
             if piece and in_think: # граница think → ответ
-                if cfg.debug["thinking"]:
+                if cfg.debug_show["thinking"]:
                     print(f"\n{ui.RST}", end="", flush=True)
                 in_think = False
             if piece:
@@ -584,7 +593,7 @@ class Agent:
         if len(out["calls"]) > 1:
             ui.wrn(f"note: {len(out['calls'])} tool calls; taking first")
                
-        if cfg.debug["response_raw"]:
+        if cfg.debug_show["response_raw"]:
             ui.raw(f"raw: {call['name']} "
                    f"{json.dumps(call['args'], ensure_ascii=False)}")
             
@@ -604,7 +613,7 @@ class Agent:
 
         ui.stat(out["stats"], len(self.context),
                 [f"t_gen {_fmt_t(t_gen)}", f"t_tool {_fmt_t(t_tool)}"])
-        ui.hrn(f"[harness][{call['name']}]: {report}")
+        ui.hrn(f"[harness call tool '{call['name']}']: {report}")
         
         # print()
 
@@ -639,8 +648,8 @@ class Agent:
             if res.done: # финальный доклад
                 self.error_streak = 0
                 self.prev_error = None
-                if cfg.debug["done"]:
-                    ui.raw("[done] message")
+                if cfg.debug_show["done"]:
+                    ui.hrn("[harness]: task done")
                 return res
 
             if self.error_streak >= cfg.max_errors:
@@ -779,15 +788,15 @@ def clear_sandbox() -> None:
     os.makedirs(cfg.home, exist_ok=True)
 
 def init():
-    if cfg.startup["clear_console"]:
+    if cfg.startup_actions["clear_console"]:
         subprocess.run(["cmd", "/c", "cls"] if os.name == "nt" else ["clear"])
-        ui.hrn("startup:  clear_console")
+        ui.hrn("clear console")
 
-    if cfg.startup["clear_sandbox"]:
+    if cfg.startup_actions["clear_sandbox"]:
         clear_sandbox()
-        ui.hrn("startup:  clear_sandbox")
+        ui.hrn("clear sandbox")
 
-    if cfg.plan_mode: ui.hrn("plan_mode")
+    if cfg.plan_mode: ui.hrn("plan mode")
     if cfg.thinking:  ui.hrn("thinking")
 
     try:
