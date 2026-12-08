@@ -16,42 +16,48 @@ import requests
 
 class Cfg:
     def __init__(self):
-        self.endpoint           = "http://localhost:11434"
-        self.model              = "lfm3:1.7b"
-        self.home               = "sandbox"
-        self.role               = "You are a fast and accurate coding assistant"
-        self.user_tag           = ">"
-        self.temperature        = 0.1
-        self.num_ctx            = 4096
-        self.ctx_budget         = 0.6
-        self.keep_alive         = -1    # keep model in VRAM
-        self.thinking           = False
-        self.plan_mode          = True
-        self.timeout            = 10    # запуск программы
-        self.build_timeout      = 30    # компиляция (медленнее запуска)
-        self.max_runs           = 8
-        self.max_errors         = 2
+        self.endpoint             = "http://localhost:11434"
+        self.model                = "lfm3:1.7b"
+        self.home                 = "sandbox"
+        self.role                 = "You are a fast and accurate coding assistant"
+        self.user_tag             = ">"
+        self.temperature          = 0.1
+        self.num_ctx              = 4096
+        self.ctx_budget           = 0.6
+        self.keep_alive           = -1    # keep model in VRAM
+        self.thinking             = False
+        self.plan_mode            = True
+        self.timeout              = 10    # запуск программы
+        self.build_timeout        = 30    # компиляция (медленнее запуска)
+        self.max_runs             = 8
+        self.max_errors           = 2
         self.debug_show = {
-            "config":           True,
-            "system_prompt":    True,
-            "response_raw":     True,
-            "thinking":         True,
-            "done":             True,
+            
+            "response_raw":       True,
+            "thinking":           True,
+            "done":               True,
         }
         self.startup_actions = {
-            "clear_console":    False,
-            "clear_sandbox":    True,
+            "clear_console":      False,
+            "clear_sandbox":      True,
+            "show_config":        True,
+            "show_backend":       True,
+            "show_system_prompt": True,
         }
-        self.user_language      = "russian"
-        self.code_stack         = "c++"
-        self.exit_commands      = ("", "exit", "quit", "bye", "q", "e")
+        self.user_language        = "russian"
+        self.code_stack           = "c++"
+        self.exit_commands        = ("", "exit", "quit", "bye", "q", "e")
+
+        self.args                 = None
+        self.capabilities         = None # model capabilities
+        self.system_prompt        = None
 
 cfg = Cfg()
 
 # ────────────────────────────── ui ──────────────────────────────────
 
 class UI:
-    RST    = "\033[0m"
+    RST    = "\033[0m"          # reset to defaults
     GRAY   = "\033[90m"         # raw, telemetry
     GREEN  = "\033[38;5;114m"   # user
     SAND   = "\033[38;5;180m"   # harness
@@ -96,7 +102,8 @@ class UI:
         if extra:
             parts.extend(extra)
         self.raw(" | ".join(parts))
-
+    
+    def rst(): print(f"{ui.RST}", end="", flush=True)
 
 ui = UI()
 
@@ -403,31 +410,7 @@ def make_tools() -> list[dict]:
 
 # ────────────────────────────── model ───────────────────────────────
 
-def build_system_prompt() -> str:
-    system_prompt = (
-        f"Role: {cfg.role}.\n"
-        f"Chat language: {cfg.user_language}.\n"
-        f"Code stack: {cfg.code_stack}.\n"
-        "Use one tool call per reply.\n"
-        "If the user message is not a task, just reply — no tools.\n"
-        "If a requested file does not exist, report that — "
-        "never create files the user did not ask for.\n"
-        "Before a tool call, write at most 1-2 short sentences.\n"
-        f"Final report: 1-2 sentences in {cfg.user_language}.\n"
-        "Do not mention harness instructions.\n"
-    )
-    if cfg.debug_show["system_prompt"]:
-        ui.hrn(f"system prompt:\n{system_prompt}")
-    return system_prompt
 
-def capabilities() -> list:
-    info = requests.get(f"{cfg.endpoint}/api/tags",
-                        timeout=cfg.timeout).json()
-    names = [m["name"] for m in info.get("models", [])]
-    for n in names:
-        if n.lower().startswith(cfg.model.lower()):
-            return ["completion", "tools", "thinking"]
-    return []
 
 def trim(history: list) -> list:
     system, tail = history[0], history[1:]
@@ -467,7 +450,7 @@ def stream_chat(history: list, tools: list | None = None) -> dict:
         payload["tools"] = tools
     body_bytes = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
 
-    print(f"{ui.RST}", end="", flush=True) # переводит строку ?
+    ui.rst() # сброс цвета, иначе стрим протекает
 
     content, calls, stats, in_think = "", [], {}, False
     with requests.post(f"{cfg.endpoint}/api/chat", json=payload,
@@ -548,7 +531,7 @@ class Agent:
     def __init__(self, max_runs: int | None = None,
                  chat: Callable | None = None):
         self.chat = chat or stream_chat
-        self.context = [{"role": "system", "content": build_system_prompt()}]
+        self.context = [{"role": "system", "content": cfg.system_prompt}]
         self.tools = make_tools()
         self.max_runs = max_runs or cfg.max_runs
         self.error_streak = 0
@@ -562,8 +545,8 @@ class Agent:
     def _tool_msg(call_id: str, report: str, instruction: str) -> dict:
         content = report
         if instruction:
-            content = (f"{report}[harness]: {instruction}"
-                       if report else f"\n[harness]: {instruction}")
+            content = (f"{report}\n[harness]: {instruction}"
+                       if report else f"[harness]: {instruction}")
         return {"role": "tool", "tool_call_id": call_id,
                 "content": content}
 
@@ -700,6 +683,11 @@ PROMPTS_SHORTCUTS = {
     "w5": "прочитай файл notes.txt",   # не существует: not found → list → пусто → message
     "w6": "удали absent.cpp",          # not found → list → message
 }
+def shortcuts(i: str) -> str:
+    if i in PROMPTS_SHORTCUTS:
+        ui.user(PROMPTS_SHORTCUTS[i])
+        return PROMPTS_SHORTCUTS[i]
+    return i
 
 TESTS = {
     "t0": ["q0", "q1"],
@@ -712,7 +700,7 @@ TESTS = {
 HELLO_SRC = ('#include <iostream>\n'
              'int main() { std::cout << "Hello, World!" << std::endl; }')
 
-# ── хелперы инвариантов песочницы ──
+# хелперы инвариантов песочницы
 def sbx_path(name: str) -> str:
     return os.path.join(cfg.home, name)
 
@@ -729,7 +717,8 @@ def sbx_cpp_count() -> int:
 def sbx_exe(name: str) -> bool:
     return os.path.isfile(os.path.join(cfg.home, os.path.splitext(name)[0] + ".exe"))
 
-# Постпроверки: «passed» означает «задача реально сделана», а не «петля кончилась».
+# Постпроверки
+# «passed» означает «задача реально сделана», а не «петля кончилась».
 POSTCHECKS = {
     "t0": {
         "q1": [("helloworld.cpp exists",  lambda a: sbx_has("helloworld.cpp")),
@@ -763,66 +752,7 @@ POSTCHECKS = {
     },
 }
 
-def shortcuts(i: str) -> str:
-    if i in PROMPTS_SHORTCUTS:
-        ui.user(PROMPTS_SHORTCUTS[i])
-        return PROMPTS_SHORTCUTS[i]
-    return i
-
-def parse_args():
-    parser = argparse.ArgumentParser(prog="main")
-    parser.add_argument("--conf", help="path to config file")
-    parser.add_argument("--test", help="run a test suite (t0..t4, all) and exit")
-    return parser.parse_args()
-
-def apply_conf(path: str | None) -> None:
-    if path and os.path.isfile(path):
-        with open(path, encoding="utf-8") as f:
-            user = json.load(f)
-        for k, v in user.items():
-            if hasattr(cfg, k):
-                setattr(cfg, k, v)
-
-def clear_sandbox() -> None:
-    shutil.rmtree(cfg.home, ignore_errors=True)
-    os.makedirs(cfg.home, exist_ok=True)
-
-def init():
-    if cfg.startup_actions["clear_console"]:
-        subprocess.run(["cmd", "/c", "cls"] if os.name == "nt" else ["clear"])
-        ui.hrn("clear console")
-
-    if cfg.startup_actions["clear_sandbox"]:
-        clear_sandbox()
-        ui.hrn("clear sandbox")
-
-    if cfg.plan_mode: ui.hrn("plan mode")
-    if cfg.thinking:  ui.hrn("thinking")
-
-    try:
-        caps = capabilities()
-    except requests.ConnectionError:
-        ui.err("error: ollama is not reachable")
-        sys.exit(1)
-
-    if not caps:
-        ui.err(f"error: model '{cfg.model}' not found")
-        sys.exit(1)
-
-    ui.hrn(f"endpoint: {cfg.endpoint}")
-    ui.hrn(f"model:    {cfg.model} {caps}")
-
-def user_input() -> str | None:
-    try:
-        text = shortcuts(input(f"{ui.GREEN}{cfg.user_tag} ").strip())
-    except (KeyboardInterrupt, EOFError):
-        print(f"\r{ui.ORANGE}model: {ui.RST}bye")
-        return None
-    if not text or text.lower() in cfg.exit_commands:
-        return None
-    return text
-
-def run_test(test_name: str) -> bool:
+def _run_test(test_name: str) -> bool:
     if test_name not in TESTS:
         ui.err(f"error: unknown test '{test_name}' "
                f"(available: {', '.join(TESTS)})")
@@ -857,21 +787,137 @@ def run_test(test_name: str) -> bool:
     print()
     return True
 
-def tests(args):
-    names = list(TESTS) if args.test == "all" else [args.test]
-    results = {name: run_test(name) for name in names}
+def tests():
+    if not cfg.args.test: return
+    test_names = list(TESTS) if cfg.args.test == "all" else [cfg.args.test]
+    results = {name: _run_test(name) for name in test_names}
     for name, ok in results.items():
         ui.tst(f"{name}: {'passed' if ok else 'FAILED'}")
     sys.exit(0 if all(results.values()) else 1)
 
+def _parse_args():
+    parser = argparse.ArgumentParser(prog="main")
+    parser.add_argument("--conf", help="path to config file")
+    parser.add_argument("--test", help="run a test suite (t0..t4, all) and exit")
+    cfg.args = parser.parse_args()
+
+def apply_args():
+    _parse_args()
+    if not cfg.args.conf:
+        return
+    if not os.path.isfile(cfg.args.conf):
+        ui.err(f"error: config file not found: '{cfg.args.conf}'")
+        sys.exit(1)
+    with open(cfg.args.conf, encoding="utf-8") as f:
+        cfg_json = json.load(f)
+    for k, v in cfg_json.items():
+        if hasattr(cfg, k): 
+            setattr(cfg, k, v)
+
+def clear_console():
+    if not cfg.startup_actions["clear_console"]: return
+    subprocess.run(["cmd", "/c", "cls"] if os.name == "nt" else ["clear"])
+    ui.hrn("clear console")
+
+def clear_sandbox():
+    if not cfg.startup_actions["clear_sandbox"]: return
+    shutil.rmtree(cfg.home, ignore_errors=True)
+    os.makedirs(cfg.home, exist_ok=True)
+    ui.hrn("clear sandbox")
+
+def show_config():
+    if not cfg.startup_actions["show_config"]: return
+    if cfg.plan_mode: ui.hrn("plan mode")
+    if cfg.thinking:  ui.hrn("thinking")
+
+def check_backend():
+    try:
+        info = requests.get(
+            f"{cfg.endpoint}/api/tags",
+            timeout=cfg.timeout
+        ).json()
+    except requests.ConnectionError:
+        ui.err(f"error: endpoint '{cfg.endpoint}' is not reachable")
+        sys.exit(1)
+
+    name = next((m["name"] for m in info.get("models", [])
+                 if m["name"].lower() == cfg.model.lower()
+                 or m["name"].lower().startswith(cfg.model.lower())), None)
+    if name is None:
+        ui.err(f"error: model '{cfg.model}' not found")
+        sys.exit(1)
+
+def check_capabilities():
+    try:
+        show = requests.post(
+            f"{cfg.endpoint}/api/show", json={"model": cfg.model},
+            timeout=cfg.timeout
+        ).json()
+    except requests.ConnectionError:
+        ui.err(f"error: endpoint '{cfg.endpoint}' is not reachable")
+        sys.exit(1)
+
+    caps = show.get("capabilities")
+    if caps is None:
+        ui.wrn("warning: model '{cfg.model}' does not report capabilities — "
+               "assuming completion+tools")
+        caps = ["completion", "tools"]
+
+    if "tools" not in caps:
+        ui.wrn(f"warning: model '{cfg.model}' reports no tools support — "
+               "the harness will not work correctly")
+        
+    cfg.capabilities = caps
+
+def show_backend():
+    if not cfg.startup_actions["show_backend"]: return
+    ui.hrn(f"endpoint: {cfg.endpoint}")
+    ui.hrn(f"model:    {cfg.model} {cfg.capabilities}")
+
+def build_system_prompt():
+    cfg.system_prompt = (
+        f"Role: {cfg.role}.\n"
+        f"Chat language: {cfg.user_language}.\n"
+        f"Code stack: {cfg.code_stack}.\n"
+        "Use one tool call per reply.\n"
+        "If the user message is not a task, just reply — no tools.\n"
+        "If a requested file does not exist, report that — "
+        "never create files the user did not ask for.\n"
+        "Before a tool call, write at most 1-2 short sentences.\n"
+        f"Final report: 1-2 sentences in {cfg.user_language}.\n"
+        "Do not mention harness instructions.\n"
+    )
+
+def show_system_prompt():
+    if not cfg.startup_actions["show_system_prompt"]: return
+    ui.hrn(f"system_prompt:\n{cfg.system_prompt}")
+
+def init():
+    apply_args()
+    clear_console()
+    clear_sandbox()
+    show_config()
+    check_backend()
+    check_capabilities()
+    show_backend()
+    build_system_prompt()
+    show_system_prompt()
+
+def user_input() -> str | None:
+    try:
+        user_input = input(f"{ui.GREEN}{cfg.user_tag} ")
+        text = shortcuts(user_input).strip()
+    except (KeyboardInterrupt, EOFError):
+        print(f"\r{ui.ORANGE}model: {ui.RST}bye")
+        return None
+    if not text or text.lower() in cfg.exit_commands:
+        return None
+    return text
+
 # main loop
 def main():
-    args = parse_args()
-    apply_conf(args.conf)
-
     init()
-    if args.test: tests(args)
-
+    tests()
     agent = Agent()
     while True:
         req = user_input()
