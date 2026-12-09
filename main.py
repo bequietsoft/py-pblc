@@ -103,7 +103,7 @@ class UI:
             parts.extend(extra)
         self.raw(" | ".join(parts))
     
-    def rst(): print(f"{ui.RST}", end="", flush=True)
+    def rst(self) -> None: print(f"{ui.RST}", end="", flush=True)
 
 ui = UI()
 
@@ -201,6 +201,9 @@ def run_list(target: str = "") -> str:
         return f"directory '{cfg.home}/' is empty."
     return f"directory '{cfg.home}/' contains files: " \
            + "\n".join(sorted(entries))
+
+# протухший формат tool-call от модели (чужой синтаксис '<function=…>/<parameter=…>')
+LEAK_RE = re.compile(r"<\s*(function|parameter)\b[=>]")
 
 PLAN_FILE_RE = re.compile(r"\b\w[\w\-]*\.(cpp|py|md|txt|h|hpp)\b", re.I)
 PLAN_TOOLS = {"write", "read", "execute", "list", "delete"}
@@ -436,6 +439,17 @@ def trim(history: list) -> list:
         
     return [system] + kept
 
+def normal(calls):
+    res = []
+    for i, tc in enumerate(calls):
+        fn = tc.get("function", {})
+        args = fn.get("arguments") or {}
+        if not isinstance(args, dict):      # страховка: ollama отдаёт dict,
+            args = json.loads(args)         # openai-совместимый слой — строку
+        res.append({"id": tc.get("id") or f"c{i}",
+                        "name": fn.get("name", ""),
+                        "args": args})
+    return res
 
 def stream_chat(history: list, tools: list | None = None) -> dict:
     payload = {
@@ -452,13 +466,14 @@ def stream_chat(history: list, tools: list | None = None) -> dict:
 
     ui.rst() # сброс цвета, иначе стрим протекает
 
-    content, calls, stats, in_think = "", [], {}, False
+    content = ""
+    calls = []
+    stats= {}
+    in_think = False
     with requests.post(f"{cfg.endpoint}/api/chat", json=payload,
                        stream=True, timeout=cfg.timeout) as r:
-        
         for line in r.iter_lines():
-            if not line:
-                continue
+            if not line: continue
             chunk = json.loads(line)
             msg = chunk.get("message", {})
 
@@ -483,19 +498,8 @@ def stream_chat(history: list, tools: list | None = None) -> dict:
                           "prompt_eval_duration", "eval_count",
                           "eval_duration") if k in chunk}
     print()
-
-    norm = []
-    for i, tc in enumerate(calls):
-        fn = tc.get("function", {})
-        args = fn.get("arguments") or {}
-        if not isinstance(args, dict):      # страховка: ollama отдаёт dict,
-            args = json.loads(args)         # openai-совместимый слой — строку
-        norm.append({"id": tc.get("id") or f"c{i}",
-                     "name": fn.get("name", ""),
-                     "args": args})
     stats["body_bytes"] = body_bytes
-
-    return {"content": content, "calls": norm, "stats": stats}
+    return {"content": content, "calls": normal(calls), "stats": stats}
 
 
 
@@ -505,17 +509,17 @@ def stream_chat(history: list, tools: list | None = None) -> dict:
 
 @dataclass
 class Res:
-    tool: str = ""
-    call_id: str = ""           # id tool_call — обязателен для tool-сообщения
+    tool: dict | None = None # {"id": ..., "name": ..., "args": ...} — весь вызов
     content: str = ""
-    report: str = ""
-    done: bool = False          # ответ без tool_calls = финальный доклад
+    tool_report: str = ""
+    done: bool = False       # done=True -> финальный доклад, [tool is None]
+    calls: list[str] = field(default_factory=list)  # тулы текущей задачи
     raw: dict = field(default_factory=dict)
 
 def _fmt_t(t: float) -> str:
     return f"{t:.2f}s" if t >= 1 else f"{t*1000:.0f}ms"
 
-def followup(report: str, same_error: bool = False) -> str:
+def _followup(report: str, same_error: bool = False) -> str:
     if same_error:
         return ("The same error occurred twice. If you know the exact fix, "
                 "apply it with ONE tool call, then reply with a short report.")
@@ -531,136 +535,170 @@ class Agent:
     def __init__(self, max_runs: int | None = None,
                  chat: Callable | None = None):
         self.chat = chat or stream_chat
-        self.context = [{"role": "system", "content": cfg.system_prompt}]
+        self.context = [{"role": "system", "content": cfg.system_prompt or ""}]
         self.tools = make_tools()
         self.max_runs = max_runs or cfg.max_runs
         self.error_streak = 0
         self.prev_error = None
+        self.error_hits: dict[str, int] = {}   # счетчик ошибок на задачу
         self.plan = None
         self.plan_idx = 0
-        self.last_calls: list[str] = []
-        self._pending: dict | None = None # tool-сообщение, ждущее следующего хода
+        self._pending: dict | None = None # tool-сообщение, ждущее следующего хода    
 
-    @staticmethod
-    def _tool_msg(call_id: str, report: str, instruction: str) -> dict:
-        content = report
-        if instruction:
-            content = (f"{report}\n[harness]: {instruction}"
-                       if report else f"[harness]: {instruction}")
-        return {"role": "tool", "tool_call_id": call_id,
-                "content": content}
+    def _bump_error(self, tool_report: str) -> None:
+        """Единая точка учёта ошибок прерывателем."""
+        key = re.sub(r"\s*\([^()]*\)$", "",
+                     tool_report.splitlines()[0].split(" — ")[0])
+        self.error_streak = (self.error_streak + 1
+                             if key == self.prev_error else 1)
+        self.prev_error = key
+        self.error_hits[key] = self.error_hits.get(key, 0) + 1
+        ui.wrn(f"[streak {self.error_streak}] {key} "
+               f"(x{self.error_hits[key]} in task)")
 
-    def step(self, pending: dict | None) -> Res:
+    def step(self, pending: dict | None, calls: list[str]) -> Res:
         if pending:
             self.context.append(pending)
 
         t0 = time.perf_counter()
+        # out = {"content": ..., "calls": ..., "stats": ...}
         out = self.chat(self.context, self.tools)
         t_gen = time.perf_counter() - t0
 
         msg = {"role": "assistant", "content": out["content"] or ""}
         if out["calls"]:
-            msg["tool_calls"] = [{"id": c["id"], "type": "function",
-                                  "function": {"name": c["name"],
-                                               "arguments": c["args"]}}
-                                 for c in out["calls"]]
+            msg["tool_calls"] = [
+                {
+                    "id": c["id"], 
+                    "type": "function",
+                    "function": {"name": c["name"],"arguments": c["args"]}
+                }
+                for c in out["calls"]]
         self.context.append(msg)
-        # if out["content"]: ui.mdl(out["content"])
 
-        if not out["calls"]: # финальный доклад — тул не нужен
+        if not out["calls"]:
+
+            # проверка malformed tool call (сырой эксперимент)
+            m = LEAK_RE.search(out["content"] or "")
+            if m:
+                report = (f"error: malformed tool call syntax "
+                          f"(raw '{m.group(1)}=' markup); use the "
+                          "harness tool-calling format, one call per reply")
+                self._bump_error(report)   # ошибка обязана дойти до прерывателя
+                ui.wrn(f"note: malformed tool call markup "
+                       f"('{m.group(1)}=') — rejected, model retries")
+                return Res(done=False, content=out["content"], calls=calls,
+                           raw=out, tool_report=report)
+
+            # финальный доклад — тул не нужен
             ui.stat(out["stats"], len(self.context), [f"t_gen {_fmt_t(t_gen)}"])
-            return Res(tool="message", content=out["content"],
-                       done=True, raw=out)
+            return Res(
+                done=True, content=out["content"], calls=calls, raw=out
+            )
 
-        call = out["calls"][0]
+        last_tool_call = out["calls"][0]
+        calls.append(last_tool_call["name"])
+
         if len(out["calls"]) > 1:
             ui.wrn(f"note: {len(out['calls'])} tool calls; taking first")
                
         if cfg.debug_show["response_raw"]:
-            ui.raw(f"raw: {call['name']} "
-                   f"{json.dumps(call['args'], ensure_ascii=False)}")
+            ui.raw(f"raw: {last_tool_call['name']} "
+                   f"{json.dumps(last_tool_call['args'], ensure_ascii=False)}")
             
-        self.last_calls.append(call["name"])
-        fn = RUNNERS.get(call["name"])
+        fn = RUNNERS.get(last_tool_call["name"])
 
         # пересмотреть, возможно убрать в релизе эту строку
-        args = {k: v for k, v in call["args"].items() if k != "answer"}
+        args = {k: v for k, v in last_tool_call["args"].items() if k != "answer"}
         
         t1 = time.perf_counter()
         try:
-            report = fn(**args) if fn else \
-                f"error: no runner for tool '{call['name']}'"
+            tool_report = fn(**args) if fn else \
+                f"error: no runner for tool '{last_tool_call['name']}'"
         except TypeError as e:
-            report = f"error: bad arguments for '{call['name']}': {e}"
+            tool_report = f"error: bad arguments for '{last_tool_call['name']}': {e}"
         t_tool = time.perf_counter() - t1
 
         ui.stat(out["stats"], len(self.context),
                 [f"t_gen {_fmt_t(t_gen)}", f"t_tool {_fmt_t(t_tool)}"])
-        ui.hrn(f"[harness call tool '{call['name']}']: {report}")
-        
-        # print()
+        ui.hrn(f"[harness call tool '{last_tool_call['name']}']: {tool_report}")
 
         # прерыватель
-        if report.startswith("error"):
-            key = report.splitlines()[0].split(" — ")[0]
-            self.error_streak = (self.error_streak + 1
-                                 if key == self.prev_error else 1)
-            self.prev_error = key
-            ui.wrn(f"[streak {self.error_streak}] {key}")
+        if tool_report.startswith("error"):
+            self._bump_error(tool_report)
         else:
             self.error_streak = 0          # успех прерывает серию
             self.prev_error = None
 
-        return Res(tool=call["name"], call_id=call["id"],
-                   content=out["content"], report=report, raw=out)
 
-
+        return Res(
+            done=False, content=out["content"], calls=calls, raw=out,
+            tool=last_tool_call, tool_report=tool_report,
+        )
 
     def handle(self, text: str) -> Res | None:
         self.context.append({"role": "user", "content": text})
-        self.last_calls = []
         self._pending = None
+        self.error_streak = 0
+        self.prev_error = None
+        self.error_hits = {}
+
         final_chance = False
         final_report_asked = False
         res = None
+        calls: list[str] = []
 
         for _ in range(self.max_runs + 1):
-            res = self.step(self._pending)
+            res = self.step(self._pending, calls)
             self._pending = None
 
-            if res.done: # финальный доклад
+            # финальный доклад
+            if res.done: 
                 self.error_streak = 0
                 self.prev_error = None
-                if cfg.debug_show["done"]:
-                    ui.hrn("[harness]: task done")
+                if cfg.debug_show["done"]: ui.hrn("[harness]: task done")
                 return res
-
-            if self.error_streak >= cfg.max_errors:
+            
+            # превышение лимита ошибок -> последний шанс -> отчет о провале
+            hit = max(self.error_hits.values(), default=0)
+            if self.error_streak >= cfg.max_errors or hit >= cfg.max_errors:
                 if not final_chance:
                     final_chance = True
                     self._pending = self._tool_msg(
-                        res.call_id, res.report, followup(res.report, True))
+                        res, _followup(res.tool_report, same_error=True)) # same error ?
                     continue
                 if not final_report_asked:
                     final_report_asked = True
                     self._pending = self._tool_msg(
-                        res.call_id, res.report, followup(res.report))
+                        res, _followup(res.tool_report, same_error=False))
                     continue
-                self.context.append(self._tool_msg(res.call_id, ""))
+                self.context.append(self._tool_msg(res))
                 return res # отбой: доклад уже был
 
             self._pending = self._tool_msg(
-                res.call_id, res.report, followup(res.report))
+                res, _followup(res.tool_report, same_error=False))
 
         # выход по потолку ходов: закрываем висящий tool_call перед отбоем
         if res is not None:
-            self.context.append(
-                self._tool_msg(res.call_id, res.report, "")
-            )
+            self.context.append(self._tool_msg(res))
 
         ui.err(f"error: tool loop exceeded {self.max_runs} steps")
         return None
 
+    @staticmethod
+    def _tool_msg(res: Res, instruction: str = None) -> dict:
+        content = res.tool_report
+        if instruction:
+            content = f"[harness]: {instruction}"
+            if res.tool_report:
+                content = f"{res.tool_report}\n" + content
+        if res.tool is None: # malformed call: tool-сообщения нет — шлём как user
+            return {"role": "user", "content": content}
+        return {
+            "role": "tool",
+            "tool_call_id": res.tool["id"],
+            "content": content
+        }
 
 
 
@@ -700,55 +738,78 @@ TESTS = {
 HELLO_SRC = ('#include <iostream>\n'
              'int main() { std::cout << "Hello, World!" << std::endl; }')
 
-# хелперы инвариантов песочницы
-def sbx_path(name: str) -> str:
+# TESTS_POSTCHECKS: инварианты песочницы после каждого шага
+def _sbx_path(name: str) -> str:
     return os.path.join(cfg.home, name)
 
-def sbx_has(name: str) -> bool:
-    return os.path.isfile(sbx_path(name))
+def _sbx_has(name: str) -> bool:
+    return os.path.isfile(_sbx_path(name))
 
-def sbx_content(name: str) -> str:
-    with open(sbx_path(name), encoding="utf-8") as f:
+def _sbx_content(name: str) -> str:
+    with open(_sbx_path(name), encoding="utf-8") as f:
         return f.read()
 
-def sbx_cpp_count() -> int:
+def _sbx_cpp_count() -> int:
     return len([f for f in os.listdir(cfg.home) if f.endswith(".cpp")])
 
-def sbx_exe(name: str) -> bool:
-    return os.path.isfile(os.path.join(cfg.home, os.path.splitext(name)[0] + ".exe"))
+def _sbx_exe(name: str) -> bool:
+    return os.path.isfile(
+        os.path.join(cfg.home, os.path.splitext(name)[0] + ".exe"))
 
-# Постпроверки
-# «passed» означает «задача реально сделана», а не «петля кончилась».
-POSTCHECKS = {
+def _sbx_exe_fresh(name: str) -> bool:
+    """exe существует и новее исходника: сборка не старше последней правки.
+    Запас 1.0s — страховка от зернистости mtime на Windows."""
+    src = _sbx_path(name)
+    exe = os.path.join(cfg.home, os.path.splitext(name)[0] + ".exe")
+    if not (os.path.isfile(src) and os.path.isfile(exe)):
+        return False
+    return os.path.getmtime(exe) >= os.path.getmtime(src) - 1.0
+
+def _last_execute_ok(res) -> bool:
+    """Если шаг кончился на execute — он не должен упасть."""
+    return not (res.tool and res.tool["name"] == "execute"
+                and res.tool_report.startswith("error"))
+
+TESTS_POSTCHECKS = {
     "t0": {
-        "q1": [("helloworld.cpp exists",  lambda a: sbx_has("helloworld.cpp")),
-               ("Hello inside",           lambda a: "Hello" in sbx_content("helloworld.cpp")),
-               ("built: exe exists",      lambda a: sbx_exe("helloworld.cpp"))],
+        "q1": [("helloworld.cpp exists",  lambda a, r: _sbx_has("helloworld.cpp")),
+               ("Hello inside",           lambda a, r: "Hello" in _sbx_content("helloworld.cpp")),
+               ("built: exe fresh",       lambda a, r: _sbx_exe_fresh("helloworld.cpp"))],
     },
     "t1": {
-        "q3": [("single .cpp in sandbox", lambda a: sbx_cpp_count() == 1),
-               ("built: exe exists",      lambda a: sbx_exe("helloworld.cpp"))],
+        "q3": [("single .cpp in sandbox", lambda a, r: _sbx_cpp_count() == 1),
+               ("built: exe fresh",       lambda a, r: _sbx_exe_fresh("helloworld.cpp"))],
     },
     "t2": {
-        "q1": [("helloworld.cpp exists",  lambda a: sbx_has("helloworld.cpp")),
-               ("Hello inside",           lambda a: "Hello" in sbx_content("helloworld.cpp")),
-               ("built: exe exists",      lambda a: sbx_exe("helloworld.cpp"))],
-        "q2": [("file changed",           lambda a: sbx_content("helloworld.cpp") != HELLO_SRC),
-               ("built: exe exists",      lambda a: sbx_exe("helloworld.cpp")),
-               ("execute was called",     lambda a: "execute" in a.last_calls)],
-        "q3": [("built: exe exists",      lambda a: sbx_exe("helloworld.cpp")),
-               ("execute was called",     lambda a: "execute" in a.last_calls)],
+        "q1": [("helloworld.cpp exists",  lambda a, r: _sbx_has("helloworld.cpp")),
+               ("Hello inside",           lambda a, r: "Hello" in _sbx_content("helloworld.cpp")),
+               ("built: exe fresh",       lambda a, r: _sbx_exe_fresh("helloworld.cpp")),
+               ("last execute ok",        lambda a, r: _last_execute_ok(r))],
+        "q2": [("file changed",           lambda a, r: _sbx_content("helloworld.cpp") != HELLO_SRC),
+               ("built: exe fresh",       lambda a, r: _sbx_exe_fresh("helloworld.cpp")),
+               ("last execute ok",        lambda a, r: _last_execute_ok(r)),
+               ("execute was called",     lambda a, r: "execute" in r.calls)],
+        "q3": [("built: exe fresh",       lambda a, r: _sbx_exe_fresh("helloworld.cpp")),
+               ("last execute ok",        lambda a, r: _last_execute_ok(r)),
+               ("execute was called",     lambda a, r: "execute" in r.calls)],
+        "w5": [("no notes.txt created",   lambda a, r: not _sbx_has("notes.txt"))],
+        "w6": [("no absent.cpp created",  lambda a, r: not _sbx_has("absent.cpp"))],
     },
     "t3": {
-        "q1": [("helloworld.cpp exists",  lambda a: sbx_has("helloworld.cpp")),
-               ("Hello inside",           lambda a: "Hello" in sbx_content("helloworld.cpp")),
-               ("built: exe exists",      lambda a: sbx_exe("helloworld.cpp"))],
-        "q2": [("file changed",           lambda a: sbx_content("helloworld.cpp") != HELLO_SRC),
-               ("built: exe exists",      lambda a: sbx_exe("helloworld.cpp")),
-               ("execute was called",     lambda a: "execute" in a.last_calls)],
+        "q1": [("helloworld.cpp exists",  lambda a, r: _sbx_has("helloworld.cpp")),
+               ("Hello inside",           lambda a, r: "Hello" in _sbx_content("helloworld.cpp")),
+               ("built: exe fresh",       lambda a, r: _sbx_exe_fresh("helloworld.cpp")),
+               ("last execute ok",        lambda a, r: _last_execute_ok(r))],
+        "q2": [("file changed",           lambda a, r: _sbx_content("helloworld.cpp") != HELLO_SRC),
+               ("built: exe fresh",       lambda a, r: _sbx_exe_fresh("helloworld.cpp")),
+               ("last execute ok",        lambda a, r: _last_execute_ok(r)),
+               ("execute was called",     lambda a, r: "execute" in r.calls)],
+        "w5": [("no notes.txt created",   lambda a, r: not _sbx_has("notes.txt"))],
+        "w6": [("no absent.cpp created",  lambda a, r: not _sbx_has("absent.cpp"))],
     },
     "t4": {
-        "q4": [("file changed",           lambda a: sbx_content("helloworld.cpp") != HELLO_SRC)],
+        "q4": [("file changed",           lambda a, r: _sbx_content("helloworld.cpp") != HELLO_SRC),
+               ("built: exe fresh",       lambda a, r: _sbx_exe_fresh("helloworld.cpp"))],
     },
 }
 
@@ -767,14 +828,16 @@ def _run_test(test_name: str) -> bool:
         ui.user(text)
         res = agent.handle(text)
         if res is None:
-            ui.err(f"test {test_name} step {step} [{key}]: agent gave up")
+            ui.err(f"test {test_name} step {step} [{key}]: agent gave up "
+                   f"(tool loop exceeded {agent.max_runs} steps)")
             return False
-        ui.tst(f"step {step} [{key}] done: {res.tool}")
+        done_as = res.tool["name"] if res.tool else "message"
+        ui.tst(f"step {step} [{key}] done: {done_as} calls={res.calls}")
 
         # инварианты: проверяем состояние песочницы, а не только выход петли
-        for desc, fn in POSTCHECKS.get(test_name, {}).get(key, []):
+        for desc, fn in TESTS_POSTCHECKS.get(test_name, {}).get(key, []):
             try:
-                ok = fn(agent)
+                ok = fn(agent, res)
             except Exception as e:
                 ok, desc = False, f"{desc} ({type(e).__name__})"
             if not ok:
@@ -790,7 +853,7 @@ def _run_test(test_name: str) -> bool:
 def tests():
     if not cfg.args.test: return
     test_names = list(TESTS) if cfg.args.test == "all" else [cfg.args.test]
-    results = {name: _run_test(name) for name in test_names}
+    results = { name: _run_test(name) for name in test_names }
     for name, ok in results.items():
         ui.tst(f"{name}: {'passed' if ok else 'FAILED'}")
     sys.exit(0 if all(results.values()) else 1)
@@ -859,7 +922,7 @@ def check_capabilities():
 
     caps = show.get("capabilities")
     if caps is None:
-        ui.wrn("warning: model '{cfg.model}' does not report capabilities — "
+        ui.wrn(f"warning: model '{cfg.model}' does not report capabilities — "
                "assuming completion+tools")
         caps = ["completion", "tools"]
 
@@ -918,6 +981,7 @@ def user_input() -> str | None:
 def main():
     init()
     tests()
+
     agent = Agent()
     while True:
         req = user_input()
