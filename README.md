@@ -1,4 +1,4 @@
-# py-pblc
+# py-harness
 poor iron 'n' rich tokenz
 
 # state
@@ -45,8 +45,8 @@ UNDER CONSTRUCTION
    The script creates the venv, installs dependencies and starts the harness
 
 3. Or manual setup:
-    git clone git@github.com:bequietsoft/py-pblc.git
-    cd py-pblc
+    git clone git@github.com:bequietsoft/py-harness.git
+    cd py-harness
     
     python -m venv .venv
     source .venv/bin/activate # Linux / macOS / Git Bash: .venv/Scripts/activate on Windows

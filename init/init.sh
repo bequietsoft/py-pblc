@@ -24,4 +24,4 @@ if ! curl -s http://localhost:11434/api/tags > /dev/null; then
     echo "install it from https://ollama.com/download and run 'ollama serve'"
 fi
 
-python pblc.py "$@"
+python main.py "$@"
