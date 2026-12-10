@@ -30,7 +30,6 @@ class Cfg:
         self.timeout              = 10    # запуск программы
         self.build_timeout        = 30    # компиляция (медленнее запуска)
         self.max_runs             = 8
-        self.max_errors           = 2
         self.debug_show = {
             
             "response_raw":       True,
@@ -127,7 +126,7 @@ def resolve_path(target: str) -> str:
         raise ValueError("target must be a file path")
     if ".." in parts:
         raise ValueError(f"path '{target}' escapes sandbox. "
-                         f"Files live inside '{cfg.home}/' only.") # access ?
+                         f"Files live inside '{cfg.home}/' only.")
     if parts[0] == cfg.home:
         parts = parts[1:]
     return os.path.join(cfg.home, *parts)
@@ -146,8 +145,8 @@ def sandboxed(fn: Callable) -> Callable:
             return f"error: runner failure: {type(e).__name__}: {e}"
     return wrapper
 
-def run_message(target: str, content: str = "") -> str:
-    return ""
+# def run_message(target: str, content: str = "") -> str:
+#     return ""
 
 # experimental
 LAST_WRITTEN: str | None = None # module state: последний target run_write
@@ -166,7 +165,7 @@ def run_write(target: str, content: str = "") -> str:
         f.write(content)
     ext = os.path.splitext(path)[1].lower()
 
-    # для исаолняемых файлов и скриптов - подсказка на запуск
+    # для исполняемых файлов и скриптов - подсказка на запуск
     hint = (" (hint: call 'execute' to build and run the project)."
             if ext in PICK_ENTRY_KNOWN_EXT else "")
     
@@ -184,7 +183,6 @@ def run_read(target: str) -> str:
     with open(path, encoding="utf-8") as f:
         return f"file '{path}' content:\n{f.read()}"
 
-# TODO - добавить пути внутри sandbox + resolve_path
 # TODO - добавить структуру папки, с размерами файлов и хэшами
 @sandboxed
 def run_list(target: str = "") -> str:
@@ -202,8 +200,7 @@ def run_list(target: str = "") -> str:
     return f"directory '{cfg.home}/' contains files: " \
            + "\n".join(sorted(entries))
 
-# протухший формат tool-call от модели (чужой синтаксис '<function=…>/<parameter=…>')
-LEAK_RE = re.compile(r"<\s*(function|parameter)\b[=>]")
+
 
 PLAN_FILE_RE = re.compile(r"\b\w[\w\-]*\.(cpp|py|md|txt|h|hpp)\b", re.I)
 PLAN_TOOLS = {"write", "read", "execute", "list", "delete"}
@@ -400,7 +397,6 @@ TOOL_SPECS = {
     },
 }
 
-# зачем ?
 def make_tools() -> list[dict]:
     return [{"type": "function",
              "function": {"name": n, "description": s["hint"],
@@ -505,56 +501,62 @@ def stream_chat(history: list, tools: list | None = None) -> dict:
 
 
 
-# ────────────────────────────── agent ───────────────────────────────
+
+# ────────────────────────────── task ──────────────────────────────
+
+# протухший формат tool-call от модели (чужой синтаксис '<function=…>/<parameter=…>')
+LEAK_RE = re.compile(r"<\s*(function|parameter)\b[=>]")
 
 @dataclass
-class Res:
-    tool: dict | None = None # {"id": ..., "name": ..., "args": ...} — весь вызов
-    content: str = ""
-    tool_report: str = ""
-    done: bool = False       # done=True -> финальный доклад, [tool is None]
-    calls: list[str] = field(default_factory=list)  # тулы текущей задачи
-    raw: dict = field(default_factory=dict)
+class Task:
+    """Задача = текст + инвариант, который идёт с ней в комплекте.
+    check(agent, res) -> список невыполненных инвариантов; пустой — выполнены."""
+    text: str
+    check: Callable | None = None   # None → дефолт-инвариант (chat-режим)
+    budget: int | None = None
+
+def default_invariant(agent, res: Res) -> list[str]:
+    """Минимальный контракт для chat-задач: последнее действие — 
+    без ошибки, ответ не содержит протухшей разметки tool-call."""
+    fails = []
+    if res.tool and res.tool_report.startswith("error"):
+        fails.append("last action failed: " + res.tool_report.splitlines()[0])
+    if LEAK_RE.search(res.content or ""):
+        fails.append("reply contains malformed tool-call markup")
+    return fails
 
 def _fmt_t(t: float) -> str:
     return f"{t:.2f}s" if t >= 1 else f"{t*1000:.0f}ms"
 
-def _followup(report: str, same_error: bool = False) -> str:
-    if same_error:
-        return ("The same error occurred twice. If you know the exact fix, "
-                "apply it with ONE tool call, then reply with a short report.")
-    if report.startswith("error"):
-        return ("Fix this error yourself with one tool call. "
-                "Do not ask the user.")
-    return "Reply with a short report to the user now."
+
+
+
+
+# ────────────────────────────── agent ───────────────────────────────
+
+
+@dataclass
+class Res:
+    tool: dict | None = None # {"id": ..., "name": ..., "args": ...} — весь вызов
+    calls: list[str] = field(default_factory=list)  # тулы текущей задачи
+    raw: dict = field(default_factory=dict)
+    content: str = ""
+    tool_report: str = ""
+    done: bool = False       # done=True -> финальный доклад, [tool is None]
+    ok:   bool = True        # инвариант задачи выполнен в пределах бюджета
+    runs: int = 0            # сколько ходов потратила петля
 
 class Agent:
-    """Свой контекст, свои счётчики. chat — инъекция генерации:
+    """Свой контекст. chat — инъекция генерации:
     None → stream_chat (боевой), callable(msgs, tools) → dict — mock."""
 
-    def __init__(self, max_runs: int | None = None,
-                 chat: Callable | None = None):
-        self.chat = chat or stream_chat
-        self.context = [{"role": "system", "content": cfg.system_prompt or ""}]
-        self.tools = make_tools()
-        self.max_runs = max_runs or cfg.max_runs
-        self.error_streak = 0
-        self.prev_error = None
-        self.error_hits: dict[str, int] = {}   # счетчик ошибок на задачу
-        self.plan = None
-        self.plan_idx = 0
-        self._pending: dict | None = None # tool-сообщение, ждущее следующего хода    
+    def __init__(self, max_runs: int | None = None, chat: Callable | None = None):
+        self.chat      = chat or stream_chat
+        self.context   = [{"role": "system", "content": cfg.system_prompt or ""}]
+        self.tools     = make_tools()
+        self.max_runs  = max_runs or cfg.max_runs
+        self._pending: dict | None = None
 
-    def _bump_error(self, tool_report: str) -> None:
-        """Единая точка учёта ошибок прерывателем."""
-        key = re.sub(r"\s*\([^()]*\)$", "",
-                     tool_report.splitlines()[0].split(" — ")[0])
-        self.error_streak = (self.error_streak + 1
-                             if key == self.prev_error else 1)
-        self.prev_error = key
-        self.error_hits[key] = self.error_hits.get(key, 0) + 1
-        ui.wrn(f"[streak {self.error_streak}] {key} "
-               f"(x{self.error_hits[key]} in task)")
 
     def step(self, pending: dict | None, calls: list[str]) -> Res:
         if pending:
@@ -577,19 +579,6 @@ class Agent:
         self.context.append(msg)
 
         if not out["calls"]:
-
-            # проверка malformed tool call (сырой эксперимент)
-            m = LEAK_RE.search(out["content"] or "")
-            if m:
-                report = (f"error: malformed tool call syntax "
-                          f"(raw '{m.group(1)}=' markup); use the "
-                          "harness tool-calling format, one call per reply")
-                self._bump_error(report)   # ошибка обязана дойти до прерывателя
-                ui.wrn(f"note: malformed tool call markup "
-                       f"('{m.group(1)}=') — rejected, model retries")
-                return Res(done=False, content=out["content"], calls=calls,
-                           raw=out, tool_report=report)
-
             # финальный доклад — тул не нужен
             ui.stat(out["stats"], len(self.context), [f"t_gen {_fmt_t(t_gen)}"])
             return Res(
@@ -608,7 +597,7 @@ class Agent:
             
         fn = RUNNERS.get(last_tool_call["name"])
 
-        # пересмотреть, возможно убрать в релизе эту строку
+        # модель может прислать 'answer' — снимаем до диспетчеризации
         args = {k: v for k, v in last_tool_call["args"].items() if k != "answer"}
         
         t1 = time.perf_counter()
@@ -623,67 +612,50 @@ class Agent:
                 [f"t_gen {_fmt_t(t_gen)}", f"t_tool {_fmt_t(t_tool)}"])
         ui.hrn(f"[harness call tool '{last_tool_call['name']}']: {tool_report}")
 
-        # прерыватель
-        if tool_report.startswith("error"):
-            self._bump_error(tool_report)
-        else:
-            self.error_streak = 0          # успех прерывает серию
-            self.prev_error = None
-
-
         return Res(
             done=False, content=out["content"], calls=calls, raw=out,
             tool=last_tool_call, tool_report=tool_report,
         )
 
-    def handle(self, text: str) -> Res | None:
-        self.context.append({"role": "user", "content": text})
+    def _finish(self, res: Res, ok: bool) -> Res:
+        if res.tool is not None: # закрываем висящий tool_call перед выходом
+            self.context.append(self._tool_msg(res))
+        res.ok = ok
+        if ok:
+            if cfg.debug_show["done"]: ui.hrn("[harness]: task done")
+        else:
+            ui.err(f"error: invariants unmet after {res.runs} step(s)")
+        return res
+
+    def handle(self, task: Task | str) -> Res:
+        if isinstance(task, str):
+            task = Task(task)
+        self.context.append({"role": "user", "content": task.text})
         self._pending = None
-        self.error_streak = 0
-        self.prev_error = None
-        self.error_hits = {}
-
-        final_chance = False
-        final_report_asked = False
-        res = None
         calls: list[str] = []
+        budget = task.budget or self.max_runs
 
-        for _ in range(self.max_runs + 1):
+        for run in range(budget + 1):
             res = self.step(self._pending, calls)
+            res.runs = run + 1
             self._pending = None
 
-            # финальный доклад
-            if res.done: 
-                self.error_streak = 0
-                self.prev_error = None
-                if cfg.debug_show["done"]: ui.hrn("[harness]: task done")
-                return res
-            
-            # превышение лимита ошибок -> последний шанс -> отчет о провале
-            hit = max(self.error_hits.values(), default=0)
-            if self.error_streak >= cfg.max_errors or hit >= cfg.max_errors:
-                if not final_chance:
-                    final_chance = True
-                    self._pending = self._tool_msg(
-                        res, _followup(res.tool_report, same_error=True)) # same error ?
-                    continue
-                if not final_report_asked:
-                    final_report_asked = True
-                    self._pending = self._tool_msg(
-                        res, _followup(res.tool_report, same_error=False))
-                    continue
-                self.context.append(self._tool_msg(res))
-                return res # отбой: доклад уже был
+            check = task.check or default_invariant   # инвариант идёт с задачей
+            fails = check(self, res)
+            if not fails:
+                if res.done:
+                    return self._finish(res, ok=True)
+                self._pending = self._tool_msg(
+                    res, "Reply with a short report to the user now.")
+                continue
+            if run < budget:
+                self._pending = self._tool_msg(
+                    res, "Task is not complete: " + "; ".join(fails)
+                         + ". Continue — one tool call per reply.")
+                continue
+            return self._finish(res, ok=False)   # бюджет исчерпан
 
-            self._pending = self._tool_msg(
-                res, _followup(res.tool_report, same_error=False))
-
-        # выход по потолку ходов: закрываем висящий tool_call перед отбоем
-        if res is not None:
-            self.context.append(self._tool_msg(res))
-
-        ui.err(f"error: tool loop exceeded {self.max_runs} steps")
-        return None
+        return self._finish(res, ok=False)       # страховка, недостижимо
 
     @staticmethod
     def _tool_msg(res: Res, instruction: str = None) -> dict:
@@ -692,16 +664,11 @@ class Agent:
             content = f"[harness]: {instruction}"
             if res.tool_report:
                 content = f"{res.tool_report}\n" + content
-        if res.tool is None: # malformed call: tool-сообщения нет — шлём как user
+        if res.tool is None:    # репромпт после done/наррации — шлём как user
             return {"role": "user", "content": content}
-        return {
-            "role": "tool",
-            "tool_call_id": res.tool["id"],
-            "content": content
-        }
-
-
-
+        return {"role": "tool",
+                "tool_call_id": res.tool["id"],
+                "content": content}
 
 
 
@@ -751,10 +718,6 @@ def _sbx_content(name: str) -> str:
 
 def _sbx_cpp_count() -> int:
     return len([f for f in os.listdir(cfg.home) if f.endswith(".cpp")])
-
-def _sbx_exe(name: str) -> bool:
-    return os.path.isfile(
-        os.path.join(cfg.home, os.path.splitext(name)[0] + ".exe"))
 
 def _sbx_exe_fresh(name: str) -> bool:
     """exe существует и новее исходника: сборка не старше последней правки.
@@ -827,9 +790,8 @@ def _run_test(test_name: str) -> bool:
         ui.tst(f"step [{key}] start")
         ui.user(text)
         res = agent.handle(text)
-        if res is None:
-            ui.err(f"test {test_name} step {step} [{key}]: agent gave up "
-                   f"(tool loop exceeded {agent.max_runs} steps)")
+        if not res.ok:
+            ui.err(f"agent gave up (invariants unmet after {res.runs} step(s))")
             return False
         done_as = res.tool["name"] if res.tool else "message"
         ui.tst(f"step {step} [{key}] done: {done_as} calls={res.calls}")
@@ -988,8 +950,7 @@ def main():
         if req is None:
             break
         res = agent.handle(req)
-        if res is None:
-            continue
+        if not res.ok: continue
         print()
 
 if __name__ == "__main__":
