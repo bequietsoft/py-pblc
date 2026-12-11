@@ -55,17 +55,19 @@ def test_list_hides_artifacts():
     assert "main.cpp" in r, r
     assert "main.exe" not in r, r
 
-def test_pick_entry_and_execute():
+def test_execute_source_semantics():
     fresh_sandbox()
-    r = main.run_execute("debug")
-    assert r.startswith("error:"), r            # пустая песочница
+    r = main.run_execute(source="a.cpp")
+    assert r.startswith("error:") and "not found" in r, r   # файла нет
     main.run_write("a.cpp", "int main(){}")
     main.run_write("b.cpp", "int main(){}")
-    r = main.run_execute("debug")
-    assert "multiple source files" in r, r
-    os.remove(main._sbx_path("b.cpp"))
-    r = main.run_execute("debug")
-    assert "build ok" in r, r
+    r = main.run_execute(source="a.cpp")
+    assert "build ok" in r, r          # два исходника — не помеха: путь явный
+    r = main.run_execute(source="missing.cpp")
+    assert r.startswith("error:") and "not found" in r, r
+    r = main.run_execute(source="a.txt")
+    assert r.startswith("error:") and "cannot execute" in r, r
+
 
 # ────────────────────────────── goals ──────────────────────────────
 
@@ -76,7 +78,7 @@ def test_goals_loop_mock():
     seq = [
         _resp(calls=[("write", {"target": "helloworld.cpp",
                                 "content": "int main(){}"})]),
-        _resp(calls=[("execute", {"target": "debug"})]),
+        _resp(calls=[("execute", {"source": "helloworld.cpp"})]),
         _resp(content="Готово."),
     ]
     agent = main.Agent(chat=lambda msgs, tools: seq.pop(0))
@@ -100,7 +102,7 @@ def test_goal_written_not_built():
         _resp(calls=[("write", {"target": "helloworld.cpp",
                                 "content": "int main(){}"})]),
         _resp(content="Сохранил."),                       # попытка закончить
-        _resp(calls=[("execute", {"target": "debug"})]),
+        _resp(calls=[("execute", {"source": "helloworld.cpp"})]),
         _resp(content="Готово."),
     ]
     agent = main.Agent(chat=lambda msgs, tools: seq.pop(0), max_runs=4)
@@ -118,7 +120,7 @@ def test_edge_success_tool_at_budget():
     seq = [
         _resp(calls=[("write", {"target": "helloworld.cpp",
                                 "content": "int main(){}"})]),
-        _resp(calls=[("execute", {"target": "debug"})]),
+        _resp(calls=[("execute", {"source": "helloworld.cpp"})]),
     ]
     agent = main.Agent(chat=lambda msgs, tools: seq.pop(0), max_runs=2)
     res = agent.handle("make helloworld.cpp and run", budget=2)
@@ -168,7 +170,7 @@ def test_malformed_then_recover():
         _malformed,
         _resp(calls=[("write", {"target": "x.cpp", "content": "int main(){}"})]),
         _resp(content="Создал файл."),                    # отклонится: не собран
-        _resp(calls=[("execute", {"target": "debug"})]),
+        _resp(calls=[("execute", {"source": "x.cpp"})]),
         _resp(content="Готово."),
     ]
     agent = main.Agent(chat=lambda msgs, tools: seq.pop(0), max_runs=5)
@@ -185,7 +187,7 @@ def test_trace_resets_per_task():
         _resp(content="Привет!"),                         # q0: чистый доклад
         _resp(calls=[("write", {"target": "helloworld.cpp",
                                 "content": "int main(){}"})]),
-        _resp(calls=[("execute", {"target": "debug"})]),
+        _resp(calls=[("execute", {"source": "helloworld.cpp"})]),
         _resp(content="Готово."),
     ]
     agent = main.Agent(chat=lambda msgs, tools: seq.pop(0))
@@ -221,13 +223,63 @@ def test_custom_goals_in_task():
     joined = " ".join((m.get("content") or "") for m in agent.context)
     assert "no successful 'read'" in joined, joined   # отклонение дошло до модели
 
+def test_empty_reply_rejected():
+    """Пустой доклад = невыполненная цель 'non-empty report':
+    отклонение, репромпт, закрытие на содержательном ответе."""
+    main.clear_sandbox()
+    seq = [
+        _resp(content=""),                 # пустой доклад — отклонение
+        _resp(content="Файл пуст."),
+    ]
+    agent = main.Agent(chat=lambda msgs, tools: seq.pop(0), max_runs=3)
+    res = agent.handle("list")
+
+    assert res.ok, res
+    joined = " ".join((m.get("content") or "") for m in agent.context)
+    assert "final reply is empty" in joined, joined
+
+# history trimer
+
+# ────────────────────────────── trim (по факту) ──────────────────────
+
+def _hist(n_tasks: int) -> list:
+    hist = [{"role": "system", "content": "s"}]
+    for i in range(n_tasks):
+        hist += [{"role": "user", "content": f"task {i}"},
+                 {"role": "assistant", "content": "",
+                  "tool_calls": [{"id": f"c{i}", "type": "function",
+                                  "function": {"name": "list", "arguments": {}}}]},
+                 {"role": "tool", "tool_call_id": f"c{i}", "content": "ok"}]
+    return hist
+
+def test_trim_off_when_under_budget():
+    """Факт в бюджете — контекст не трогается вовсе."""
+    hist = _hist(3)
+    assert main.trim(hist, 100) == hist
+
+def test_trim_by_fact_drops_old_keeps_tail():
+    """Перелив факта: свежий хвост пропорционально сохранён, пары целы,
+    головы-tool без вызова не остаётся."""
+    hist = _hist(20)                        # 61 сообщение
+    out = main.trim(hist, real_used=8000)   # бюджет 2457 → keep ≈ 18
+    assert out[0]["role"] == "system", out[0]
+    assert 2 < len(out) < len(hist), len(out)
+    assert out[-1] == hist[-1], out[-1]     # свежий хвост цел
+    assert out[1]["role"] != "tool", out[1] # результат не оторван от вызова
+    for i in range(1, len(out)):            # каждая пара call/result неразрывна
+        if out[i]["role"] == "tool":
+            prev = out[i - 1]
+            assert prev["role"] == "assistant" and prev.get("tool_calls"), (i, prev)
+            assert out[i]["tool_call_id"] == prev["tool_calls"][0]["id"], i
+
+
 ALL_TESTS = [
     test_write_read_roundtrip,
     test_identical_write_rejected,
     test_escape_sandbox_rejected,
     test_absolute_path_behavior,
     test_list_hides_artifacts,
-    test_pick_entry_and_execute,
+    test_execute_source_semantics,
     test_goals_loop_mock,
     test_goal_written_not_built,
     test_edge_success_tool_at_budget,
@@ -236,6 +288,9 @@ ALL_TESTS = [
     test_malformed_then_recover,
     test_trace_resets_per_task,
     test_custom_goals_in_task,
+    test_empty_reply_rejected,
+    test_trim_off_when_under_budget,
+    test_trim_by_fact_drops_old_keeps_tail
 ]
 
 for t in ALL_TESTS:

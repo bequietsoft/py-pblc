@@ -5,6 +5,7 @@ import subprocess
 import sys
 import time
 import re
+import hashlib
 
 import argparse
 from dataclasses import dataclass, field
@@ -22,6 +23,7 @@ class Cfg:
         self.role                 = "You are a fast and accurate coding assistant"
         self.user_tag             = ">"
         self.temperature          = 0.1
+        self.repeat_penalty       = 1.1   # штраф за повторы: гасит дубли докладов
         self.num_ctx              = 4096
         self.ctx_budget           = 0.6
         self.keep_alive           = -1    # -1 хранить модель в VRAM подольше
@@ -82,8 +84,10 @@ class UI:
     def user(self, text: str) -> None:
         print(f"{self.GREEN}{cfg.user_tag} {text}{self.RST}")
 
+    def _fmt_t(self, t: float) -> str:
+        return f"{t:.2f}s" if t >= 1 else f"{t*1000:.0f}ms"
     def stat(self, stats: dict, context_len: int = 0,
-             extra: list | None = None) -> None:
+             t_gen: float = 0.0, t_tool: float = 0.0) -> None:
         if not stats.get("eval_count"):
             return
         gen_s = stats["eval_duration"] / 1e9
@@ -95,13 +99,15 @@ class UI:
         used = stats.get("prompt_eval_count", 0)
         if used:
             pct = used / cfg.num_ctx * 100
-            flag = " !" if pct >= 90 else "" # близко к переполнению
+            flag = " !" if pct >= 90 else ""  # близко к переполнению
             parts.append(f"ctx: {used}/{cfg.num_ctx} ({pct:.0f}%){flag}")
 
         if context_len:
-            parts.append(f"msgs: {context_len}") # реально отправлено модели
-        if extra:
-            parts.extend(extra)
+            parts.append(f"msgs: {context_len}")
+        if t_gen:
+            parts.append(f"t_gen {self._fmt_t(t_gen)}")
+        if t_tool:
+            parts.append(f"t_tool {self._fmt_t(t_tool)}")
         self.raw(" | ".join(parts))
 
     def rst(self) -> None: print(f"{ui.RST}", end="", flush=True)
@@ -123,9 +129,9 @@ class UI:
             elif ln.startswith("stdout:"):
                 in_stdout, in_stderr = True, False
                 out.append(self.RST + ln)
-            elif ln.startswith("(note:"):
+            elif ln.startswith("note:"):
                 in_stderr = in_stdout = False
-                out.append(self.BASH_CLR + ln)
+                out.append(self.SAND + ln)
             elif in_stderr:
                 out.append(self.ERR_CLR + ln)
             elif in_stdout:
@@ -135,6 +141,7 @@ class UI:
         if out:
             print("\n".join(out) + self.RST)
 
+    
 
     def print_color_table(self):
         for i in range(256):
@@ -255,8 +262,6 @@ def sandboxed(fn: Callable) -> Callable:
             return f"error: runner failure: {type(e).__name__}: {e}"
     return wrapper
 
-# experimental
-LAST_WRITTEN: str | None = None # module state: последний target run_write
 @sandboxed
 def run_write(target: str, content: str = "") -> str:
     global LAST_WRITTEN
@@ -272,12 +277,10 @@ def run_write(target: str, content: str = "") -> str:
         f.write(content)
     ext = os.path.splitext(path)[1].lower()
 
-    # для исполняемых файлов и скриптов - подсказка на запуск
-    hint = (" (hint: call 'execute' to build and run the project)."
-            if ext in PICK_ENTRY_KNOWN_EXT else "")
-
-    LAST_WRITTEN = os.path.relpath(path, cfg.home).replace("\\", "/")
-
+    rel = os.path.relpath(path, cfg.home).replace(os.sep, "/")
+    hint = (f" (hint: call execute(source='{rel}') to build and run)"
+            if ext in RUN_RECIPES else "")
+    
     return (f"saved file '{path}' size=({os.path.getsize(path)} bytes)" + hint)
 
 @sandboxed
@@ -307,44 +310,41 @@ def run_list(target: str = "") -> str:
     return f"directory '{cfg.home}/' contains files: " \
            + "\n".join(sorted(entries))
 
-STDIN_RE = re.compile(r"cin\s*>>|getline|scanf|fgets|\binput\s*\(")
 
-# run_execute helper
-# TODO - продумать выбор точки входа в проект,
-# сейчас наивный ход - единственный файл в папке
-def _pick_entry() -> tuple[str | None, str]:
-    cands = []
-    for root, _, files in os.walk(cfg.home):
-        for f in files:
-            if os.path.splitext(f)[1].lower() in PICK_ENTRY_KNOWN_EXT:
-                cands.append(os.path.join(root, f))
-    if not cands:
-        return None, (
-            f"error: no source file in '{cfg.home}', "
-             "write a file first"
-        )
-    if len(cands) > 1:
-        rels = sorted(os.path.relpath(c, cfg.home).replace("\\", "/")
-                      for c in cands)
-        note = (f"; you just wrote '{LAST_WRITTEN}'"
-                if LAST_WRITTEN in rels else "")
-        return None, (
-            f"error: multiple source files: {', '.join(rels)} — "
-            f"keep exactly one{note}"
-        )
-    return cands[0], ""
+# _filter_compiler_output helper
+def _is_err_line(ln: str) -> bool:
+    """Строка с ошибкой компиляции. Регистронезависимо: g++ пишет
+    'error:' всегда в нижнем регистре, но страховка бесплатна."""
+    low = ln.lower()
+    return "error:" in low or "undefined reference" in low
 
 # run_execute helper
 def _filter_compiler_output(stderr: str, limit: int = 10) -> str:
+    """Оставляем строки ошибок и до 2 строк контекста под каждой
+    (исходная строка кода и каретка '^'). Не опирается на формат путей —
+    работает одинаково на Windows и POSIX. splitlines() съедает и \\n, и \\r\\n."""
     lines = stderr.splitlines()
-    errs = [ln for ln in lines
-            if "error:" in ln or "undefined reference" in ln]
-    ctx  = [ln for ln in lines if ln.startswith(f"{cfg.home}") and ln not in errs]
-    keep = (errs + ctx)[:limit]
-    if not keep:                        # ошибка без опознаваемых строк
-        keep = lines[:5]
+    keep: list[str] = []
+    i = 0
+    while i < len(lines):
+        if _is_err_line(lines[i]):
+            keep.append(lines[i])
+            i += 1
+            for _ in range(2):              # исходник + каретка под ошибкой
+                if (i < len(lines) and lines[i].strip()
+                        and not _is_err_line(lines[i])):
+                    keep.append(lines[i])
+                    i += 1
+                else:
+                    break
+        else:
+            i += 1                          # строки вне блоков ошибок — мимо
+    if not keep:                            # ошибка без опознаваемых строк:
+        keep = lines[-5:]                   # ошибка почти всегда в конце
+    keep = keep[:limit]
     if len(keep) < len(lines):
-        keep.append("... (compiler output truncated, recompile after run)") # recompile after run
+        keep.append("... (compiler output truncated — "
+                    "fix the errors and call execute again)")
     return "\n".join(keep)
 
 # run_execute helper
@@ -354,33 +354,52 @@ def _truncate_output(stdout: str, limit: int = 20) -> str:
         return "\n".join(lines[:limit]) + "\n... (output truncated)"
     return stdout
 
+# run_execute helper
+def _exe_path(src: str) -> str:
+    """Путь к бинарю для исходника src: с '.exe' на Windows,
+    без суффикса на POSIX (конвенция gcc/clang).
+    Единственное место, где эта платформенная разница задана."""
+    return os.path.splitext(src)[0] + (".exe" if os.name == "nt" else "")
+
+_LAST_BUILD_HASHES = {}
 @sandboxed
-def run_execute(target: str, content: str = "") -> str:
-    # 1. режим
+def run_execute(source: str = "", target: str = "debug") -> str:
+    # 1. исходник обязателен и внутри песочницы
+    if not (source or "").strip():
+        return ("error: execute needs the source file: "
+                "execute(source='helloworld.cpp', target='debug')")
+    ext = os.path.splitext(source)[1].lower()
+    if ext not in RUN_RECIPES:
+        return (f"error: cannot execute '{source}' — "
+                f"supported: {', '.join(sorted(RUN_RECIPES))}")
+    src = resolve_path(source)
+    if not os.path.isfile(src):
+        return (f"error: source '{source}' not found — "
+                "call 'write' first, or 'list' to see existing files")
+
+    # 2. режим сборки
     mode = (target or "debug").strip().lower() or "debug"
     if mode not in BUILD_RECIPES:
-        return (f"error: unknown build mode '{target}'. "
-                "target must be 'debug' or 'release', not a file path — "
-                "the entry file is picked automatically. "
-                "Call execute with target 'debug'.")
+        return (f"error: unknown build mode '{target}' — use 'debug' or 'release'")
 
-    # 2. исходник
-    entry, problem = _pick_entry()
-    if entry is None:
-        return problem
-    src, ext = entry, os.path.splitext(entry)[1].lower()
-    exe = os.path.splitext(src)[0] + ".exe" if os.name == "nt" \
-        else os.path.splitext(src)[0]
+    exe = _exe_path(src)
+    unchanged = False  
 
-    # 3. сборка
-    cmd = BUILD_RECIPES[mode] + [src, "-o", exe]
-    ui.cmd(f"cmd: {cmd}")
-    cp = subprocess.run(cmd, capture_output=True, text=True,
-                        encoding="utf-8", errors="replace",
-                        timeout=cfg.build_timeout,
-                        stdin=subprocess.DEVNULL)
-    if cp.returncode != 0:
-        return f"error: build failed ({mode})\n{_filter_compiler_output(cp.stderr)}"
+    # 3. сборка — только компилируемые исходники; скрипты (.py) идут как есть
+    if ext != ".py":
+        cmd = BUILD_RECIPES[mode] + [src, "-o", exe]
+        ui.cmd(f"cmd: {cmd}")
+        cp = subprocess.run(cmd, capture_output=True, text=True,
+                            encoding="utf-8", errors="replace",
+                            timeout=cfg.build_timeout,
+                            stdin=subprocess.DEVNULL)
+        if cp.returncode != 0:
+            return f"error: build failed ({mode})\n{_filter_compiler_output(cp.stderr)}"
+        
+        # запомним хэш последней сборки исходника
+        h = hashlib.md5(open(src, "rb").read()).hexdigest()
+        unchanged = _LAST_BUILD_HASHES.get(src) == h
+        _LAST_BUILD_HASHES[src] = h
 
     # 4. запуск
     run_cmd = [p.format(src=src, exe=exe) for p in RUN_RECIPES[ext]]
@@ -400,23 +419,27 @@ def run_execute(target: str, content: str = "") -> str:
                 f"stdout tail:\n{_truncate_output(out, limit=5)}")
 
     # 5. сборка отчёта
-    reads_stdin = True # страховка: не прочитали — считаем, что читает
+    reads_stdin = False                     # не прочитали — программа чистая, note не нужен
     try:
+        STDIN_RE = re.compile(r"cin\s*>>|getline|scanf|fgets|\binput\s*\(")
         with open(src, encoding="utf-8", errors="replace") as f:
             reads_stdin = bool(STDIN_RE.search(f.read()))
     except OSError:
         pass
 
-    parts = [f"build ok ({mode})", f"exit code: {cp.returncode}"]
+    parts = [f"build ok ({mode})"]
+    if unchanged:
+        parts.append("note: source unchanged since last build — "
+                     "the output above is from the same source")
+    parts.append(f"exit code: {cp.returncode}")
     if cp.stdout.strip():
         parts.append("stdout:\n" + _truncate_output(cp.stdout))
     if cp.stderr.strip():
         parts.append("stderr:\n" + _truncate_output(cp.stderr))
     if reads_stdin:
-        parts.append("(note: stdin is empty — reads return EOF/empty; "
-                     "that is expected, not a bug)")
+        parts.append("note: stdin is empty — reads return EOF/empty; "
+                     "that is expected, not a bug")
     return "\n".join(parts)
-
 
 @sandboxed
 def run_delete(target: str) -> str:
@@ -468,17 +491,18 @@ TOOL_SPECS = {
     },
 
     "execute": {
-        "hint": "build and run the program or script",
+        "hint": ("build and run a program: give the source file; "
+                "target is the build mode ('debug' or 'release')"),
         "params": {
             "type": "object",
             "properties": {
-                "target": {
-                    "type": "string",
-                    "enum": ["debug", "release"]
-                }
+                "source": {"type": "string",
+                        "description": "path to the source file, e.g. 'helloworld.cpp'"},
+                "target": {"type": "string", "enum": ["debug", "release"],
+                        "description": "build mode, default 'debug'"},
             },
-            "required": ["target"]
-        }
+            "required": ["source"],
+        },
     },
 }
 
@@ -493,31 +517,42 @@ def make_tools() -> list[dict]:
 
 # ────────────────────────────── model ───────────────────────────────
 
-def trim(history: list) -> list:
-    system, tail = history[0], history[1:]
+_LAST_PROMPT = 0        # факт: prompt_eval_count последнего живого вызова
+
+def trim(history: list, real_used: int = 0) -> list:
+    """Обрезка по факту. Оценок токенов нет: и триггер, и масштаб —
+    реальный prompt_eval_count прошлого вызова. Перелив бюджета →
+    оставляем пропорциональный свежий хвост истории; границу реза
+    сдвигаем, чтобы не оторвать tool-результат от его вызова."""
     budget = int(cfg.num_ctx * cfg.ctx_budget)
-    kept, used = [], 0
-    for msg in reversed(tail):
-        cost = max(len(msg.get("content") or "") // 3, 1)
-        if used + cost > budget and kept:
-            break
-        kept.append(msg)
-        used += cost
-    kept.reverse()
-
-    # не оставляем осиротевших: tool без пары и assistant(tool_calls) без ответа
-    while kept and kept[0]["role"] == "tool":
-        kept.pop(0)
-    while kept and kept[0]["role"] == "assistant" and kept[0].get("tool_calls"):
-        kept.pop(0)
-
-    if len(kept) < len(tail):          # печатаем только когда реально что-то отрезали
-        ui.hrn(f"context trimmed: {len(tail)} -> {len(kept)} msgs "
-               f"({used}/{budget} tok est)")
-
+    if not real_used or real_used <= budget:
+        return history
+    system, tail = history[0], history[1:]
+    keep = max(int(len(tail) * budget / real_used), 2)
+    while keep < len(tail) and tail[len(tail) - keep]["role"] == "tool":
+        keep += 1                       # граница не рвёт пару call/result
+    kept = tail[len(tail) - keep:]
+    ui.hrn(f"context trimmed: {len(tail)} -> {len(kept)} msgs "
+           f"(real {real_used}/{budget} tok)")
     return [system] + kept
 
-def normal(calls):
+def _build_payload(messages: list, tools: list | None) -> dict:
+    """Payload запроса. Оценки больше нет — она была нужна только дрейф-чеку."""
+    payload = {
+        "model":      cfg.model,
+        "keep_alive": cfg.keep_alive,
+        "think":      cfg.thinking,
+        "messages":   messages,
+        "stream":     True,
+        "options": {"temperature": cfg.temperature, 
+                    "num_ctx": cfg.num_ctx,
+                    "repeat_penalty": cfg.repeat_penalty},
+    }
+    if tools:
+        payload["tools"] = tools
+    return payload
+
+def _normal(calls):
     res = []
     for i, tc in enumerate(calls):
         fn = tc.get("function", {})
@@ -529,39 +564,31 @@ def normal(calls):
                         "args": args})
     return res
 
-def stream_chat(history: list, tools: list | None = None) -> dict:
-    payload = {
-        "model":      cfg.model,
-        "keep_alive": cfg.keep_alive,
-        "stream":     True,
-        "think":      cfg.thinking,
-        "messages":   trim(history),
-        "options":    {"temperature": cfg.temperature, "num_ctx": cfg.num_ctx},
-    }
-    if tools:
-        payload["tools"] = tools
-    body_bytes = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+STAT_KEYS = ("load_duration", "prompt_eval_count", "prompt_eval_duration",
+             "eval_count", "eval_duration")
 
-    ui.rst() # сброс цвета
-
-    content = ""
-    calls = []
-    stats= {}
-    in_think = False
-    with requests.post(f"{cfg.endpoint}/api/chat", json=payload,
+def _stream_read(payload: dict) -> dict:
+    """Один запрос со стримом: печатает thinking/content на лету,
+    собирает content, calls, stats. Сериализация — одна: тело и в запрос,
+    и в body_bytes."""
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    ui.rst()                                    # сброс цвета перед стримом
+    content, calls, stats, in_think = "", [], {}, False
+    with requests.post(f"{cfg.endpoint}/api/chat", data=body,
+                       headers={"Content-Type": "application/json"},
                        stream=True, timeout=cfg.timeout) as r:
         for line in r.iter_lines():
-            if not line: continue
+            if not line:
+                continue
             chunk = json.loads(line)
             msg = chunk.get("message", {})
-
             th = msg.get("thinking") or ""
             if th:
                 if cfg.debug_show["thinking"]:
                     print(f"\033[90m{th}\033[0m", end="", flush=True)
                 in_think = True
             piece = msg.get("content") or ""
-            if piece and in_think: # граница think → ответ
+            if piece and in_think:              # граница think → ответ
                 if cfg.debug_show["thinking"]:
                     print(f"\n{ui.RST}", end="", flush=True)
                 in_think = False
@@ -571,31 +598,27 @@ def stream_chat(history: list, tools: list | None = None) -> dict:
             if msg.get("tool_calls"):
                 calls.extend(msg["tool_calls"])
             if chunk.get("done"):
-                stats = {k: chunk[k] for k in
-                         ("load_duration", "prompt_eval_count",
-                          "prompt_eval_duration", "eval_count",
-                          "eval_duration") if k in chunk}
+                stats = {k: chunk[k] for k in STAT_KEYS if k in chunk}
     print()
-    stats["body_bytes"] = body_bytes
-    return {"content": content, "calls": normal(calls), "stats": stats}
+    stats["body_bytes"] = len(body)
+    return {"content": content, "calls": _normal(calls), "stats": stats}
 
+def stream_chat(history: list, tools: list | None = None) -> dict:
+    global _LAST_PROMPT                          # до первого обращения
+    messages = trim(history, _LAST_PROMPT)
+    payload = _build_payload(messages, tools)
+    out = _stream_read(payload)
+    if out["stats"].get("prompt_eval_count"):
+        _LAST_PROMPT = out["stats"]["prompt_eval_count"]    # факт на следующий шаг
+    return out
 
-
-
-# ────────────────────────────── task ──────────────────────────────
-
-# протухший формат tool-call от модели (чужой синтаксис '<function=…>/<parameter=…>')
-LEAK_RE = re.compile(r"<\s*(function|parameter)\b[=>]")
-
-def _fmt_t(t: float) -> str:
-    return f"{t:.2f}s" if t >= 1 else f"{t*1000:.0f}ms"
 
 
 
 # ────────────────────────────── goals ──────────────────────────────
 
 # Адаптер: постчек → цель уровня done
-def _goals_from_postchecks(postchecks) -> list[Goal]:
+def _goals_from_postchecks(postchecks) -> "list[Goal]":
     """Постчек = цель уровня done: тот же инвариант работает в живой петле
     (отклонение + репромпт), а не только после выхода из handle.
     Дефолтные цели сохраняются всегда — постчеки их дополняют."""
@@ -627,6 +650,8 @@ def _g_last_action_ok(agent, res) -> str | None:
     return None
 
 def _g_clean_reply(agent, res) -> str | None:
+    # протухший формат tool-call от модели (чужой синтаксис '<function=…>/<parameter=…>')
+    LEAK_RE = re.compile(r"<\s*(function|parameter)\b[=>]")
     if LEAK_RE.search(res.content or ""):
         return "reply contains malformed tool-call markup"
     return None
@@ -647,12 +672,26 @@ def _g_written_source_built(agent, res) -> str | None:
         return None
     return "source file written but not built and run — call 'execute' first"
 
+def _g_report_present(agent, res) -> str | None:
+    """Инвариант завершения: финальный доклад обязан существовать.
+    Пустой content при закрытии задачи — это неответ, а не решение.
+    Краевой успех тула (tool is not None) не наказываем — там доклада
+    и не предполагается: цель уже проверена на предыдущих успехах."""
+    if res.done and res.tool is None and not (res.content or "").strip():
+        return "final reply is empty"
+    return None
+
 DEFAULT_GOALS = [
-    Goal("every action must succeed",            _g_last_action_ok,      "every"),
-    Goal("reply must be clean tool-call format", _g_clean_reply,         "every"),
+    Goal("every action must succeed",              _g_last_action_ok,     "every"),
+    Goal("reply must be clean tool-call format",   _g_clean_reply,        "every"),
+    Goal("task ends with a non-empty report",      _g_report_present,     "done"),
     Goal("a written program is built and run before finishing",
-                                                 _g_written_source_built, "done"),
+                                                   _g_written_source_built, "done"),
 ]
+
+
+
+# ────────────────────────────── task ──────────────────────────────
 
 @dataclass
 class Task:
@@ -660,8 +699,6 @@ class Task:
     text: str
     goals: list | None = None   # None → DEFAULT_GOALS
     budget: int | None = None
-
-
 
 
 # ────────────────────────────── agent ───────────────────────────────
@@ -711,14 +748,18 @@ class Agent:
                 for c in out["calls"]]
         self.context.append(msg)
 
+        # ветка message:
+
         if not out["calls"]:
             # финальный доклад — тул не нужен
             self.trace.append({"name": "message", "ok": True,
                                "target": "", "error": ""})
-            ui.stat(out["stats"], len(self.context), [f"t_gen {_fmt_t(t_gen)}"])
+            ui.stat(out["stats"], len(self.context), t_gen=t_gen)
             return Res(
                 done=True, content=out["content"], calls=calls, raw=out
             )
+
+        # ветка tool:
 
         last_tool_call = out["calls"][0]
         calls.append(last_tool_call["name"])
@@ -750,8 +791,7 @@ class Agent:
             "error": "" if ok else tool_report.splitlines()[0],
         })
 
-        ui.stat(out["stats"], len(self.context),
-                [f"t_gen {_fmt_t(t_gen)}", f"t_tool {_fmt_t(t_tool)}"])
+        ui.stat(out["stats"], len(self.context), t_gen=t_gen, t_tool=t_tool)
 
         ui.tool_report(last_tool_call['name'], tool_report)
 
@@ -768,7 +808,6 @@ class Agent:
             if cfg.debug_show["done"]: ui.hrn("task: done")
         else:
             ui.err(f"error: goals unmet after {res.runs} step(s)")
-
         return res
 
     def handle(self, task: Task | str, budget: int | None = None) -> Res:
@@ -803,7 +842,9 @@ class Agent:
                 except Exception as e:
                     msg = f"goal check error: {type(e).__name__}: {e}"
                 if msg:
-                    fails.append(f"{g.describe} — {msg}")
+                    fails.append(msg if msg == g.describe # дедупликация репромпта
+                                 else f"{g.describe} — {msg}")
+
 
             if not fails:
                 if res.done:
@@ -872,8 +913,7 @@ TESTS = {
 HELLO_SRC = ('#include <iostream>\n'
              'int main() { std::cout << "Hello, World!" << std::endl; }')
 
-# TESTS_POSTCHECKS: инварианты песочницы после каждого шага
-# TODO - миграция в Task.goals: те же инварианты и тот же текст отклонения
+# TESTS_POSTCHECKS: инварианты песочницы
 def _sbx_path(name: str) -> str:
     return os.path.join(cfg.home, name)
 
@@ -890,11 +930,10 @@ def _sbx_cpp_count() -> int:
 def _sbx_exe_fresh(name: str) -> bool:
     """exe существует и новее исходника: сборка не старше последней правки.
     Запас 1.0s — страховка от зернистости mtime на Windows."""
-    src = _sbx_path(name)
-    exe = os.path.join(cfg.home, os.path.splitext(name)[0] + ".exe")
-    if not (os.path.isfile(src) and os.path.isfile(exe)):
-        return False
-    return os.path.getmtime(exe) >= os.path.getmtime(src) - 1.0
+    srcp = _sbx_path(name)
+    exe = _exe_path(srcp)
+    return (os.path.isfile(exe)
+            and os.path.getmtime(exe) >= os.path.getmtime(srcp))
 
 # Формулировки постчеков — повелительные: они теперь текст отклонения
 # описание — это то, что модель увидит в «Solution rejected: …». «execute was called»
@@ -1035,12 +1074,33 @@ def clear_sandbox():
     if not cfg.startup_actions["clear_sandbox"]: return
     shutil.rmtree(cfg.home, ignore_errors=True)
     os.makedirs(cfg.home, exist_ok=True)
+    _LAST_BUILD_HASHES.clear()
     ui.hrn("clear sandbox")
 
 def show_config():
     if not cfg.startup_actions["show_config"]: return
-    if cfg.thinking:  ui.hrn("thinking")
-    if cfg.debug_show.get("happy_kitty"): ui.hrn("happy kitty")
+    SKIP = ("args", "capabilities", "system_prompt")   # сервисные, не настройки
+
+    def fmt(v):
+        if isinstance(v, bool):
+            return "on" if v else "off"
+        if isinstance(v, str):
+            s = v if len(v) <= 40 else v[:37] + "..."
+            return f"'{s}'"
+        if isinstance(v, float):
+            return f"{v:g}"                            # 0.6, а не 0.600000
+        if isinstance(v, dict):                        # флаги: только включённые
+            on = [k for k, x in v.items() if x]
+            return f"[{','.join(on)}]" if on else "[none]"
+        if isinstance(v, (list, tuple, set)):
+            items = [str(x) for x in v]
+            s = ",".join(items[:6]) + (",..." if len(items) > 6 else "")
+            return f"[{s}]"
+        return str(v)
+
+    pairs = [f"{k}={fmt(v)}" for k, v in vars(cfg).items()
+             if k not in SKIP and v is not None]
+    ui.hrn("config: " + " | ".join(pairs))
 
 def check_backend():
     try:
@@ -1100,6 +1160,7 @@ def build_system_prompt():
         "Do not mention harness instructions.\n"
         "Programs must not wait for user input: "
         "read stdin once or just print and exit.\n"
+        "Always answer in the chat language — every reply, no exceptions.\n"
     )
 
 def show_system_prompt():
@@ -1140,8 +1201,9 @@ def main():
         if req is None:
             break
         res = agent.handle(req)
-        if res.ok: ui.happy_kitty()
-        print()
+        if res.ok: 
+            ui.happy_kitty()
+            print()
 
 if __name__ == "__main__":
     main()
@@ -1171,4 +1233,31 @@ handle — единый цикл отклонения: цели собирают
 Тексты: invariants unmet → goals unmet (в _finish и в сообщении теста), 
 докстринги переписаны под цель; граница ответственности зафиксирована в 
 докстринге Goal — только механически проверяемое.
+
+t3 passed целиком — самый длинный прогон из всех, включая репар-пути на удалении. 
+Архитектуру целей можно считать устоявшейся: два живых прогона подряд (t2, t3) без 
+единого ложного «done» и без единого лишнего отклонения.
+
+Что показал прогон
+q2 — эмерджентное правильное поведение. Модель сама, без отклонений, выбрала read → 
+write → execute: прочитала текущий файл перед правкой, потом записала и собрала. 
+Это лучший вариант из возможных, и цель «записал — собери» ни разу не понадобилась 
+как кнут — модель договорилась сама.
+w6 — нулевое решение тоже легитимно. Модель не стала звать delete (файла нет — в 
+list это уже видно) и просто отчиталась. Цель «absent.cpp must not be created» 
+зелёная. Формально и семантически корректно: «удали X» при отсутствии X разрешается 
+честным докладом, а не фантомным вызовом.
+w5 — репар-путь read→list→доклад отработал штатно, как и в t2.
+
+Главная находка: монолог течёт в контент
+Смотрите q1 и w6: длинные рассуждения («собачьим образом запустить…», «Но в предыдущих 
+инструкциях… Let's try delete anyway…») — это не thinking-канал, это модель льёт 
+внутренний монолог в content, потому что cfg.thinking = False, а LFM3 умеет thinking 
+(в capabilities он есть). Последствия: расцветает контекст (w6 — один ход в 5.5 секунды 
+и куча токенов), доклад пачкается рассуждениями, и это всё едет в историю следующему ходу.
+Дешёвый эксперимент без правки кода: cfg.thinking = True — рассуждения уйдут в 
+thinking-канал (серый стрим уже умеет его печатать и отделять), а в контент попадёт 
+чистый доклад. Риск умеренный: маленькая модель может путаться в распределении, 
+поэтому прогон стоит на t3 как эталоне — сравнить tok/s, контекст и число репаров. 
+Если станет хуже — откат одной константой.
 '''
