@@ -31,19 +31,19 @@ class Cfg:
         self.build_timeout        = 30    # компиляция (медленнее запуска)
         self.max_runs             = 8
         self.debug_show = {
-            
             "response_raw":       True,
             "thinking":           True,
             "done":               True,
+            "happy_kitty":        True    # довольный котенок когда задача done
         }
         self.startup_actions = {
-            "clear_console":      False,
+            "clear_console":      True,
             "clear_sandbox":      True,
             "show_config":        True,
             "show_backend":       True,
             "show_system_prompt": True,
         }
-        self.user_language        = "russian"
+        self.user_language        = "russian (русский)"
         self.code_stack           = "c++"
         self.exit_commands        = ("", "exit", "quit", "bye", "q", "e")
 
@@ -55,24 +55,26 @@ cfg = Cfg()
 
 # ────────────────────────────── ui ──────────────────────────────────
 
+_ANSI = True # sys.stdout.isatty() # гасить ANSI, когда stdout не терминал
+
 class UI:
-    RST    = "\033[0m"          # reset to defaults
-    GRAY   = "\033[90m"         # raw, telemetry
-    GREEN  = "\033[38;5;114m"   # user
-    SAND   = "\033[38;5;180m"   # harness
-    ORANGE = "\033[38;5;214m"   # model
-    YELLOW = "\033[38;5;226m"   # warnings
-    RED    = "\033[38;5;196m"   # errors
-    BLUE   = "\033[38;5;33m"    # test
-    BLUE2  = "\033[38;5;122m"   # bash
+    RST      = "\033[0m"        if _ANSI else ""
+    GRAY     = "\033[90m"       if _ANSI else ""
+    GREEN    = "\033[38;5;114m" if _ANSI else ""
+    SAND     = "\033[38;5;180m" if _ANSI else ""
+    ORANGE   = "\033[38;5;214m" if _ANSI else ""
+    YELLOW   = "\033[38;5;226m" if _ANSI else ""
+    ERR_CLR  = "\033[38;5;196m" if _ANSI else ""
+    BLUE     = "\033[38;5;33m"  if _ANSI else ""
+    BASH_CLR = "\033[38;5;120m" if _ANSI else ""
 
     def _say(self, text: str, color: str = "") -> None:
         print(f"{color}{text}{self.RST}" if color else text)
 
     def raw(self, text: str) -> None: self._say(text, self.GRAY)
-    def err(self, text: str) -> None: self._say(text, self.RED)
+    def err(self, text: str) -> None: self._say(text, self.ERR_CLR)
     def hrn(self, text: str) -> None: self._say(text, self.SAND)
-    def cmd(self, text: str) -> None: self._say(text, self.BLUE2)
+    def cmd(self, text: str) -> None: self._say(text, self.BASH_CLR)
     def wrn(self, text: str) -> None: self._say(text, self.YELLOW)
     def tst(self, text: str) -> None: self._say(text, self.BLUE)
     def mod(self, text: str) -> None: self._say(text, self.ORANGE)
@@ -103,6 +105,114 @@ class UI:
         self.raw(" | ".join(parts))
     
     def rst(self) -> None: print(f"{ui.RST}", end="", flush=True)
+
+    def tool_report(self, name: str, text: str) -> None:
+        """Отчёт тула: заголовок песочный, тело — белое,
+        stdout — голубой как cmd, stderr — красный."""
+        self._say(f"called tool: '{name}'", self.SAND)
+        body_is_error = text.startswith("error:")
+        out = []
+        in_stderr = in_stdout = False
+        for ln in text.splitlines():
+            if body_is_error:
+                out.append(self.ERR_CLR + ln)
+                continue
+            if ln.startswith("stderr:"):
+                in_stderr, in_stdout = True, False
+                out.append(self.RST + ln)
+            elif ln.startswith("stdout:"):
+                in_stdout, in_stderr = True, False
+                out.append(self.RST + ln)
+            elif ln.startswith("(note:"):
+                in_stderr = in_stdout = False
+                out.append(self.BASH_CLR + ln)
+            elif in_stderr:
+                out.append(self.ERR_CLR + ln)
+            elif in_stdout:
+                out.append(self.BASH_CLR + ln)
+            else:
+                out.append(self.RST + ln)      # тело отчёта — белое
+        if out:
+            print("\n".join(out) + self.RST)
+
+
+            
+    def print_color_table(self):
+        for i in range(256): 
+            print(f"\033[38;5;{i}m{i:3d}\033[0m", end="  ")
+        print()
+
+    # ────────────────────────────── ui - kitten ──────────────────────────────
+
+    HIDE = "\033[?25l"   # спрятать курсор
+    SHOW = "\033[?25h"   # показать курсор
+    UP3 = "\033[3A"   # курсор на 3 строки вверх
+    CLR = "\033[2K"   # очистка текущей строки
+    CAT_FRAMES = [
+        ["  ^ ^  ", " (O O) ", "__|||  "],
+        ["  ^ ^  ", " (o o) ", " _|||  "],
+        ["  ^ ^  ", " (- -) ", "  |||  "],
+        ["  ^ ^  ", " (o o) ", "  |||_ "],
+        ["  ^ ^  ", " (O O) ", "  |||__"],
+        ["  ^ ^  ", " (o o) ", "  |||_ "],
+        ["  ^ ^  ", " (- -) ", "  |||  "],
+        ["  ^ ^  ", " (o o) ", " _|||  "],
+    ]
+
+    def _drain_stdin(self) -> None:
+        """Вычитать всё, что попало в буфер ввода за время анимации:
+        иначе случайный Enter прочитается input() как пустая строка = выход."""
+        try:
+            import msvcrt                       # Windows
+            while msvcrt.kbhit():
+                msvcrt.getwch()                 # выкидываем символ
+        except ImportError:                     # POSIX
+            import select
+            fd = sys.stdin.fileno()
+            while select.select([fd], [], [], 0)[0]:
+                if not sys.stdin.read(1):
+                    break                       # EOF — выходим
+
+    def happy_kitty(self, run_s: float = 2) -> None:
+        """Анимация после task: done. Живёт run_s или до первой клавиши;
+        затем стирает себя и отдаёт строку ввода."""
+        if not cfg.debug_show.get("happy_kitty"):
+            return
+        if cfg.args and cfg.args.test:      # отсекаем только --test-прогоны
+            return
+        if os.name == "nt":
+            os.system("")                   # включить ANSI в консоли Windows
+        try:
+            import msvcrt
+            def pressed(): return bool(msvcrt.kbhit())
+        except ImportError:                 # POSIX
+            import select
+            def pressed():
+                return bool(select.select([sys.stdin], [], [], 0)[0])
+
+        t0 = time.monotonic()
+        step = 0
+        try:
+            while True:
+                if time.monotonic() - t0 >= run_s or pressed():
+                    break
+                if step == 0:
+                    print(self.HIDE, end="")          # спрятали — и сразу первый кадр
+                else:
+                    print(self.UP3, end="")
+                print("\n".join(self.CLR + ui.GREEN + line
+                                for line in self.CAT_FRAMES[step % len(self.CAT_FRAMES)])
+                    + ui.RST)
+                step += 1
+                time.sleep(0.25)
+        except KeyboardInterrupt:
+            pass                            # Ctrl+C убивает только кота
+        finally:
+            if step:                        # кот успел нарисоваться — стереть
+                print(f"\r{ui.RST}{self.UP3}{self.CLR}\033[1B{self.CLR}\033[1B{self.CLR}\033[2A",
+                    end="", flush=True)
+            print(self.SHOW, end="", flush=True) # курсор вернуть всегда
+            self._drain_stdin()
 
 ui = UI()
 
@@ -234,6 +344,7 @@ def run_plan(steps: list | None = None) -> str:
         return f"error: {err}"
     return f"plan accepted ({len(steps)} step{'s' if len(steps) != 1 else ''})"
 
+STDIN_RE = re.compile(r"cin\s*>>|getline|scanf|fgets|\binput\s*\(")
 
 # run_execute helper
 # TODO - продумать выбор точки входа в проект, 
@@ -282,6 +393,7 @@ def _truncate_output(stdout: str, limit: int = 20) -> str:
 
 @sandboxed
 def run_execute(target: str, content: str = "") -> str:
+    # 1. режим
     mode = (target or "debug").strip().lower() or "debug"
     if mode not in BUILD_RECIPES:
         return (f"error: unknown build mode '{target}'. "
@@ -289,6 +401,7 @@ def run_execute(target: str, content: str = "") -> str:
                 "the entry file is picked automatically. "
                 "Call execute with target 'debug'.")
     
+    # 2. исходник
     entry, problem = _pick_entry()
     if entry is None:
         return problem
@@ -296,28 +409,51 @@ def run_execute(target: str, content: str = "") -> str:
     exe = os.path.splitext(src)[0] + ".exe" if os.name == "nt" \
         else os.path.splitext(src)[0]
 
+    # 3. сборка
     cmd = BUILD_RECIPES[mode] + [src, "-o", exe]
     ui.cmd(f"cmd: {cmd}")
     cp = subprocess.run(cmd, capture_output=True, text=True,
                         encoding="utf-8", errors="replace",
                         timeout=cfg.build_timeout,
                         stdin=subprocess.DEVNULL)
-    
     if cp.returncode != 0:
         return f"error: build failed ({mode})\n{_filter_compiler_output(cp.stderr)}"
 
+    # 4. запуск
     run_cmd = [p.format(src=src, exe=exe) for p in RUN_RECIPES[ext]]
     ui.cmd(f"cmd: {run_cmd}")
-    cp = subprocess.run(run_cmd, capture_output=True, text=True,
-                        encoding="utf-8", errors="replace",
-                        timeout=cfg.timeout,
-                        stdin=subprocess.DEVNULL)
+    try:
+        cp = subprocess.run(run_cmd, capture_output=True, text=True,
+                            encoding="utf-8", errors="replace",
+                            timeout=cfg.timeout,
+                            stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired as e:
+        out = e.stdout or ""
+        if isinstance(out, bytes):
+            out = out.decode("utf-8", "replace")
+        return (f"error: program timed out after {cfg.timeout}s — likely waits "
+                "for user input or loops forever; programs must not require "
+                "interactive input\n"
+                f"stdout tail:\n{_truncate_output(out, limit=5)}")
 
-    out = (f"build ok ({mode})\nexit code: {cp.returncode}\n"
-           f"stdout:\n{_truncate_output(cp.stdout)}").strip()
+    # 5. сборка отчёта
+    reads_stdin = True # страховка: не прочитали — считаем, что читает
+    try:
+        with open(src, encoding="utf-8", errors="replace") as f:
+            reads_stdin = bool(STDIN_RE.search(f.read()))
+    except OSError:
+        pass
+
+    parts = [f"build ok ({mode})", f"exit code: {cp.returncode}"]
+    if cp.stdout.strip():
+        parts.append("stdout:\n" + _truncate_output(cp.stdout))
     if cp.stderr.strip():
-        out += f"\nstderr:\n{_truncate_output(cp.stderr)}"
-    return out
+        parts.append("stderr:\n" + _truncate_output(cp.stderr))
+    if reads_stdin:
+        parts.append("(note: stdin is empty — reads return EOF/empty; "
+                     "that is expected, not a bug)")
+    return "\n".join(parts)
+
 
 @sandboxed
 def run_delete(target: str) -> str:
@@ -430,7 +566,7 @@ def trim(history: list) -> list:
         kept.pop(0)
 
     if len(kept) < len(tail):          # печатаем только когда реально что-то отрезали
-        ui.hrn(f"[harness]: context trimmed: {len(tail)} -> {len(kept)} msgs "
+        ui.hrn(f"context trimmed: {len(tail)} -> {len(kept)} msgs "
                f"({used}/{budget} tok est)")
         
     return [system] + kept
@@ -610,7 +746,9 @@ class Agent:
 
         ui.stat(out["stats"], len(self.context),
                 [f"t_gen {_fmt_t(t_gen)}", f"t_tool {_fmt_t(t_tool)}"])
-        ui.hrn(f"[harness call tool '{last_tool_call['name']}']: {tool_report}")
+        # ui.tool_report(f"called tool: '{last_tool_call['name']}'"
+        #                f"tool report: {tool_report}")
+        ui.tool_report(last_tool_call['name'], tool_report)
 
         return Res(
             done=False, content=out["content"], calls=calls, raw=out,
@@ -622,9 +760,10 @@ class Agent:
             self.context.append(self._tool_msg(res))
         res.ok = ok
         if ok:
-            if cfg.debug_show["done"]: ui.hrn("[harness]: task done")
+            if cfg.debug_show["done"]: ui.hrn("task: done")
         else:
             ui.err(f"error: invariants unmet after {res.runs} step(s)")
+
         return res
 
     def handle(self, task: Task | str) -> Res:
@@ -645,9 +784,15 @@ class Agent:
             if not fails:
                 if res.done:
                     return self._finish(res, ok=True)
-                self._pending = self._tool_msg(
-                    res, "Reply with a short report to the user now.")
-                continue
+                if run < budget:
+                    tail = (" or call 'execute' to build and run "
+                            "the just-written program"
+                            if LAST_WRITTEN else "")
+                    self._pending = self._tool_msg(
+                        res, "Reply with a short report to the user now."
+                             + tail)
+                    continue
+
             if run < budget:
                 self._pending = self._tool_msg(
                     res, "Task is not complete: " + "; ".join(fails)
@@ -854,6 +999,7 @@ def show_config():
     if not cfg.startup_actions["show_config"]: return
     if cfg.plan_mode: ui.hrn("plan mode")
     if cfg.thinking:  ui.hrn("thinking")
+    if cfg.debug_show.get("happy_kitty"): ui.hrn("happy kitty")
 
 def check_backend():
     try:
@@ -902,15 +1048,17 @@ def show_backend():
 def build_system_prompt():
     cfg.system_prompt = (
         f"Role: {cfg.role}.\n"
-        f"Chat language: {cfg.user_language}.\n"
+        f"Chat language: {cfg.user_language}\n"
         f"Code stack: {cfg.code_stack}.\n"
         "Use one tool call per reply.\n"
         "If the user message is not a task, just reply — no tools.\n"
         "If a requested file does not exist, report that — "
         "never create files the user did not ask for.\n"
         "Before a tool call, write at most 1-2 short sentences.\n"
-        f"Final report: 1-2 sentences in {cfg.user_language}.\n"
+        f"Report: 1-2 sentences in {cfg.user_language}.\n"
         "Do not mention harness instructions.\n"
+        "Programs must not wait for user input: "
+        "read stdin once or just print and exit.\n"
     )
 
 def show_system_prompt():
@@ -941,6 +1089,7 @@ def user_input() -> str | None:
 
 # main loop
 def main():
+    # ui.print_color_table()
     init()
     tests()
 
@@ -950,7 +1099,7 @@ def main():
         if req is None:
             break
         res = agent.handle(req)
-        if not res.ok: continue
+        if res.ok: ui.happy_kitty()
         print()
 
 if __name__ == "__main__":

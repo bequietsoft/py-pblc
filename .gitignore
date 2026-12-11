@@ -226,4 +226,4 @@ __marimo__/
 .*
 *.chat.md
 sandbox
-tests
+*.log
