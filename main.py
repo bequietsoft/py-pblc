@@ -24,9 +24,8 @@ class Cfg:
         self.temperature          = 0.1
         self.num_ctx              = 4096
         self.ctx_budget           = 0.6
-        self.keep_alive           = -1    # keep model in VRAM
+        self.keep_alive           = -1    # -1 хранить модель в VRAM подольше
         self.thinking             = False
-        self.plan_mode            = True
         self.timeout              = 10    # запуск программы
         self.build_timeout        = 30    # компиляция (медленнее запуска)
         self.max_runs             = 8
@@ -52,6 +51,7 @@ class Cfg:
         self.system_prompt        = None
 
 cfg = Cfg()
+
 
 # ────────────────────────────── ui ──────────────────────────────────
 
@@ -103,7 +103,7 @@ class UI:
         if extra:
             parts.extend(extra)
         self.raw(" | ".join(parts))
-    
+
     def rst(self) -> None: print(f"{ui.RST}", end="", flush=True)
 
     def tool_report(self, name: str, text: str) -> None:
@@ -136,9 +136,8 @@ class UI:
             print("\n".join(out) + self.RST)
 
 
-            
     def print_color_table(self):
-        for i in range(256): 
+        for i in range(256):
             print(f"\033[38;5;{i}m{i:3d}\033[0m", end="  ")
         print()
 
@@ -146,8 +145,8 @@ class UI:
 
     HIDE = "\033[?25l"   # спрятать курсор
     SHOW = "\033[?25h"   # показать курсор
-    UP3 = "\033[3A"   # курсор на 3 строки вверх
-    CLR = "\033[2K"   # очистка текущей строки
+    UP3 = "\033[3A"      # курсор на 3 строки вверх
+    CLR = "\033[2K"      # очистка текущей строки
     CAT_FRAMES = [
         ["  ^ ^  ", " (O O) ", "__|||  "],
         ["  ^ ^  ", " (o o) ", " _|||  "],
@@ -216,6 +215,7 @@ class UI:
 
 ui = UI()
 
+
 # ────────────────────────────── tools ───────────────────────────────
 
 BUILD_RECIPES = {
@@ -255,9 +255,6 @@ def sandboxed(fn: Callable) -> Callable:
             return f"error: runner failure: {type(e).__name__}: {e}"
     return wrapper
 
-# def run_message(target: str, content: str = "") -> str:
-#     return ""
-
 # experimental
 LAST_WRITTEN: str | None = None # module state: последний target run_write
 @sandboxed
@@ -278,7 +275,7 @@ def run_write(target: str, content: str = "") -> str:
     # для исполняемых файлов и скриптов - подсказка на запуск
     hint = (" (hint: call 'execute' to build and run the project)."
             if ext in PICK_ENTRY_KNOWN_EXT else "")
-    
+
     LAST_WRITTEN = os.path.relpath(path, cfg.home).replace("\\", "/")
 
     return (f"saved file '{path}' size=({os.path.getsize(path)} bytes)" + hint)
@@ -310,44 +307,10 @@ def run_list(target: str = "") -> str:
     return f"directory '{cfg.home}/' contains files: " \
            + "\n".join(sorted(entries))
 
-
-
-PLAN_FILE_RE = re.compile(r"\b\w[\w\-]*\.(cpp|py|md|txt|h|hpp)\b", re.I)
-PLAN_TOOLS = {"write", "read", "execute", "list", "delete"}
-
-def _plan_validate(steps) -> str | None:
-    if not isinstance(steps, list):
-        return "plan: 'steps' must be a JSON array of strings"
-    if not 1 <= len(steps) <= 4:
-        return f"plan: {len(steps)} steps — allowed 1..4"
-    for i, s in enumerate(steps, 1):
-        if not isinstance(s, str) or not s.strip():
-            return f"plan: step {i} is empty"
-        words = s.strip().lower().split()
-        tool = words[0].strip(",")
-        if tool not in PLAN_TOOLS:
-            return (f"plan: step {i} must start with a tool name "
-                    f"({', '.join(sorted(PLAN_TOOLS))}); got '{s.strip()}'")
-        # сигнатура: у execute нет произвольных аргументов — только режим
-        if tool == "execute":
-            if len(words) > 1 and words[1].strip(",") not in ("debug", "release"):
-                return (f"plan: step {i} — 'execute' takes 'debug' or 'release', "
-                        f"got '{s.strip()}'; rewrite it")
-        if tool in ("write", "delete", "read") and not PLAN_FILE_RE.search(s):
-            return f"plan: step {i} must name a file to {tool}"
-    return None
-
-@sandboxed
-def run_plan(steps: list | None = None) -> str:
-    err = _plan_validate(steps)
-    if err:
-        return f"error: {err}"
-    return f"plan accepted ({len(steps)} step{'s' if len(steps) != 1 else ''})"
-
 STDIN_RE = re.compile(r"cin\s*>>|getline|scanf|fgets|\binput\s*\(")
 
 # run_execute helper
-# TODO - продумать выбор точки входа в проект, 
+# TODO - продумать выбор точки входа в проект,
 # сейчас наивный ход - единственный файл в папке
 def _pick_entry() -> tuple[str | None, str]:
     cands = []
@@ -363,7 +326,7 @@ def _pick_entry() -> tuple[str | None, str]:
     if len(cands) > 1:
         rels = sorted(os.path.relpath(c, cfg.home).replace("\\", "/")
                       for c in cands)
-        note = (f"; you just wrote '{LAST_WRITTEN}'" 
+        note = (f"; you just wrote '{LAST_WRITTEN}'"
                 if LAST_WRITTEN in rels else "")
         return None, (
             f"error: multiple source files: {', '.join(rels)} — "
@@ -381,7 +344,7 @@ def _filter_compiler_output(stderr: str, limit: int = 10) -> str:
     if not keep:                        # ошибка без опознаваемых строк
         keep = lines[:5]
     if len(keep) < len(lines):
-        keep.append("... (compiler output truncated, recompile after run)") # recompile after run 
+        keep.append("... (compiler output truncated, recompile after run)") # recompile after run
     return "\n".join(keep)
 
 # run_execute helper
@@ -400,7 +363,7 @@ def run_execute(target: str, content: str = "") -> str:
                 "target must be 'debug' or 'release', not a file path — "
                 "the entry file is picked automatically. "
                 "Call execute with target 'debug'.")
-    
+
     # 2. исходник
     entry, problem = _pick_entry()
     if entry is None:
@@ -469,26 +432,12 @@ RUNNERS: dict[str, Callable] = {
         "write":   run_write,
         "read":    run_read,
         "list":    run_list,
-        "plan":    run_plan,
         "execute": run_execute,
         "delete":  run_delete,
     }.items()
 }
 
 TOOL_SPECS = {
-    "plan": {
-        "hint": ("optional: short algorithm BEFORE acting; "
-                 "each step starts with a tool name"),
-        "params": {
-            "type": "object",
-            "properties": {
-                "steps": {"type": "array", "items": {"type": "string"},
-                          "description": "1-4 steps, e.g. 'write helloworld.cpp'"},
-            },
-            "required": ["steps"],
-        },
-    },
-
     "write": {
         "hint": "create or overwrite a file",
         "params": {
@@ -507,7 +456,7 @@ TOOL_SPECS = {
                            "required": ["target"]}
     },
 
-    # TODO - превратить в list target
+    # TODO - превратить в list target ?
     "list":    {"hint": "list files",
                 "params": {"type": "object", "properties": {}}
     },
@@ -537,15 +486,12 @@ def make_tools() -> list[dict]:
     return [{"type": "function",
              "function": {"name": n, "description": s["hint"],
                           "parameters": s["params"]}}
-            for n, s in TOOL_SPECS.items()
-            if n != "plan" or cfg.plan_mode]
+            for n, s in TOOL_SPECS.items()]
 
 
 
 
 # ────────────────────────────── model ───────────────────────────────
-
-
 
 def trim(history: list) -> list:
     system, tail = history[0], history[1:]
@@ -568,7 +514,7 @@ def trim(history: list) -> list:
     if len(kept) < len(tail):          # печатаем только когда реально что-то отрезали
         ui.hrn(f"context trimmed: {len(tail)} -> {len(kept)} msgs "
                f"({used}/{budget} tok est)")
-        
+
     return [system] + kept
 
 def normal(calls):
@@ -596,7 +542,7 @@ def stream_chat(history: list, tools: list | None = None) -> dict:
         payload["tools"] = tools
     body_bytes = len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
 
-    ui.rst() # сброс цвета, иначе стрим протекает
+    ui.rst() # сброс цвета
 
     content = ""
     calls = []
@@ -636,34 +582,84 @@ def stream_chat(history: list, tools: list | None = None) -> dict:
 
 
 
-
-
 # ────────────────────────────── task ──────────────────────────────
 
 # протухший формат tool-call от модели (чужой синтаксис '<function=…>/<parameter=…>')
 LEAK_RE = re.compile(r"<\s*(function|parameter)\b[=>]")
 
-@dataclass
-class Task:
-    """Задача = текст + инвариант, который идёт с ней в комплекте.
-    check(agent, res) -> список невыполненных инвариантов; пустой — выполнены."""
-    text: str
-    check: Callable | None = None   # None → дефолт-инвариант (chat-режим)
-    budget: int | None = None
-
-def default_invariant(agent, res: Res) -> list[str]:
-    """Минимальный контракт для chat-задач: последнее действие — 
-    без ошибки, ответ не содержит протухшей разметки tool-call."""
-    fails = []
-    if res.tool and res.tool_report.startswith("error"):
-        fails.append("last action failed: " + res.tool_report.splitlines()[0])
-    if LEAK_RE.search(res.content or ""):
-        fails.append("reply contains malformed tool-call markup")
-    return fails
-
 def _fmt_t(t: float) -> str:
     return f"{t:.2f}s" if t >= 1 else f"{t*1000:.0f}ms"
 
+
+
+# ────────────────────────────── goals ──────────────────────────────
+
+# Адаптер: постчек → цель уровня done
+def _goals_from_postchecks(postchecks) -> list[Goal]:
+    """Постчек = цель уровня done: тот же инвариант работает в живой петле
+    (отклонение + репромпт), а не только после выхода из handle.
+    Дефолтные цели сохраняются всегда — постчеки их дополняют."""
+    return DEFAULT_GOALS + [
+        Goal(
+            describe=desc,
+            check=lambda a, r, fn=fn, desc=desc: None if fn(a, r) else desc,
+            at="done",
+        )
+        for desc, fn in postchecks
+    ]
+
+@dataclass
+class Goal:
+    """Инвариант действий. check(agent, res) -> None — цель достигнута,
+    строка — что не выполнено (текст уходит модели в репромпт).
+    at='every' — проверяется каждый шаг, at='done' — при попытке завершить.
+    Граница ответственности: цели описывают только то, что харнесс умеет
+    проверить механически; полноту решения пользователь судит по докладу."""
+    describe: str
+    check: Callable
+    at: str = "every"        # "every" | "done"
+
+BUILD_EXT = PICK_ENTRY_KNOWN_EXT          # {".cpp", ".py"}
+
+def _g_last_action_ok(agent, res) -> str | None:
+    if agent.trace and not agent.trace[-1]["ok"]:
+        return "action failed: " + (agent.trace[-1]["error"] or "unknown")
+    return None
+
+def _g_clean_reply(agent, res) -> str | None:
+    if LEAK_RE.search(res.content or ""):
+        return "reply contains malformed tool-call markup"
+    return None
+
+def _g_written_source_built(agent, res) -> str | None:
+    """Постусловие write: исполняемый исходник, записанный в этой задаче,
+    должен быть собран и запущен успешным execute после записи.
+    Инвариант над всей трассой задачи: порядок действий не важен,
+    переписывания и удаления учитываются автоматически."""
+    last = -1
+    for i, e in enumerate(agent.trace):
+        if e["name"] == "write" and e["ok"] and \
+           os.path.splitext(e["target"])[1].lower() in BUILD_EXT:
+            last = i
+    if last < 0:
+        return None
+    if any(e["name"] == "execute" and e["ok"] for e in agent.trace[last:]):
+        return None
+    return "source file written but not built and run — call 'execute' first"
+
+DEFAULT_GOALS = [
+    Goal("every action must succeed",            _g_last_action_ok,      "every"),
+    Goal("reply must be clean tool-call format", _g_clean_reply,         "every"),
+    Goal("a written program is built and run before finishing",
+                                                 _g_written_source_built, "done"),
+]
+
+@dataclass
+class Task:
+    """Задача = текст + цели, которые идут с ней в комплекте."""
+    text: str
+    goals: list | None = None   # None → DEFAULT_GOALS
+    budget: int | None = None
 
 
 
@@ -679,7 +675,7 @@ class Res:
     content: str = ""
     tool_report: str = ""
     done: bool = False       # done=True -> финальный доклад, [tool is None]
-    ok:   bool = True        # инвариант задачи выполнен в пределах бюджета
+    ok:   bool = True        # цели задачи выполнены в пределах бюджета
     runs: int = 0            # сколько ходов потратила петля
 
 class Agent:
@@ -692,22 +688,23 @@ class Agent:
         self.tools     = make_tools()
         self.max_runs  = max_runs or cfg.max_runs
         self._pending: dict | None = None
-
+        self.trace: list[dict] = []      # шаги текущей задачи: name/ok/target/error
+        self.goals: list = DEFAULT_GOALS
 
     def step(self, pending: dict | None, calls: list[str]) -> Res:
         if pending:
             self.context.append(pending)
 
-        t0 = time.perf_counter()
+        start_time = time.perf_counter()
         # out = {"content": ..., "calls": ..., "stats": ...}
         out = self.chat(self.context, self.tools)
-        t_gen = time.perf_counter() - t0
+        t_gen = time.perf_counter() - start_time
 
         msg = {"role": "assistant", "content": out["content"] or ""}
         if out["calls"]:
             msg["tool_calls"] = [
                 {
-                    "id": c["id"], 
+                    "id": c["id"],
                     "type": "function",
                     "function": {"name": c["name"],"arguments": c["args"]}
                 }
@@ -716,6 +713,8 @@ class Agent:
 
         if not out["calls"]:
             # финальный доклад — тул не нужен
+            self.trace.append({"name": "message", "ok": True,
+                               "target": "", "error": ""})
             ui.stat(out["stats"], len(self.context), [f"t_gen {_fmt_t(t_gen)}"])
             return Res(
                 done=True, content=out["content"], calls=calls, raw=out
@@ -726,16 +725,16 @@ class Agent:
 
         if len(out["calls"]) > 1:
             ui.wrn(f"note: {len(out['calls'])} tool calls; taking first")
-               
+
         if cfg.debug_show["response_raw"]:
             ui.raw(f"raw: {last_tool_call['name']} "
                    f"{json.dumps(last_tool_call['args'], ensure_ascii=False)}")
-            
+
         fn = RUNNERS.get(last_tool_call["name"])
 
         # модель может прислать 'answer' — снимаем до диспетчеризации
         args = {k: v for k, v in last_tool_call["args"].items() if k != "answer"}
-        
+
         t1 = time.perf_counter()
         try:
             tool_report = fn(**args) if fn else \
@@ -744,10 +743,16 @@ class Agent:
             tool_report = f"error: bad arguments for '{last_tool_call['name']}': {e}"
         t_tool = time.perf_counter() - t1
 
+        ok = not tool_report.startswith("error")
+        self.trace.append({
+            "name": last_tool_call["name"], "ok": ok,
+            "target": last_tool_call["args"].get("target", ""),
+            "error": "" if ok else tool_report.splitlines()[0],
+        })
+
         ui.stat(out["stats"], len(self.context),
                 [f"t_gen {_fmt_t(t_gen)}", f"t_tool {_fmt_t(t_tool)}"])
-        # ui.tool_report(f"called tool: '{last_tool_call['name']}'"
-        #                f"tool report: {tool_report}")
+
         ui.tool_report(last_tool_call['name'], tool_report)
 
         return Res(
@@ -762,45 +767,62 @@ class Agent:
         if ok:
             if cfg.debug_show["done"]: ui.hrn("task: done")
         else:
-            ui.err(f"error: invariants unmet after {res.runs} step(s)")
+            ui.err(f"error: goals unmet after {res.runs} step(s)")
 
         return res
 
-    def handle(self, task: Task | str) -> Res:
+    def handle(self, task: Task | str, budget: int | None = None) -> Res:
         if isinstance(task, str):
             task = Task(task)
+        self.goals = task.goals or DEFAULT_GOALS
+        self.trace = []                      # каждая задача — с чистой трассы
         self.context.append({"role": "user", "content": task.text})
         self._pending = None
         calls: list[str] = []
-        budget = task.budget or self.max_runs
+        budget = budget or task.budget or self.max_runs
 
-        for run in range(budget + 1):
+        for run in range(budget + 1):        # потолок вызовов модели: budget+1
             res = self.step(self._pending, calls)
             res.runs = run + 1
             self._pending = None
 
-            check = task.check or default_invariant   # инвариант идёт с задачей
-            fails = check(self, res)
+            # бюджет = успешные вызовы тулов: бюджетный успех завершает
+            # решение — цели 'done' проверяются на нём же, без нового хода
+            solved = sum(1 for e in self.trace
+                         if e["ok"] and e["name"] != "message")
+            if res.tool and not res.tool_report.startswith("error") \
+               and solved >= budget:
+                res.done = True
+
+            fails = []
+            for g in self.goals:
+                if g.at == "done" and not res.done:
+                    continue
+                try:
+                    msg = g.check(self, res)
+                except Exception as e:
+                    msg = f"goal check error: {type(e).__name__}: {e}"
+                if msg:
+                    fails.append(f"{g.describe} — {msg}")
+
             if not fails:
                 if res.done:
                     return self._finish(res, ok=True)
                 if run < budget:
-                    tail = (" or call 'execute' to build and run "
-                            "the just-written program"
-                            if LAST_WRITTEN else "")
                     self._pending = self._tool_msg(
-                        res, "Reply with a short report to the user now."
-                             + tail)
+                        res, "Reply with a short report to the user now.")
                     continue
+                return self._finish(res, ok=True)   # потолок: решение принято
 
             if run < budget:
                 self._pending = self._tool_msg(
-                    res, "Task is not complete: " + "; ".join(fails)
-                         + ". Continue — one tool call per reply.")
+                    res, "Solution rejected: " + "; ".join(fails)
+                         + ". Search for another way — one tool call per reply.")
                 continue
-            return self._finish(res, ok=False)   # бюджет исчерпан
+            return self._finish(res, ok=False)      # бюджет исчерпан
 
-        return self._finish(res, ok=False)       # страховка, недостижимо
+        return self._finish(res, ok=False)
+
 
     @staticmethod
     def _tool_msg(res: Res, instruction: str = None) -> dict:
@@ -851,6 +873,7 @@ HELLO_SRC = ('#include <iostream>\n'
              'int main() { std::cout << "Hello, World!" << std::endl; }')
 
 # TESTS_POSTCHECKS: инварианты песочницы после каждого шага
+# TODO - миграция в Task.goals: те же инварианты и тот же текст отклонения
 def _sbx_path(name: str) -> str:
     return os.path.join(cfg.home, name)
 
@@ -873,51 +896,73 @@ def _sbx_exe_fresh(name: str) -> bool:
         return False
     return os.path.getmtime(exe) >= os.path.getmtime(src) - 1.0
 
-def _last_execute_ok(res) -> bool:
-    """Если шаг кончился на execute — он не должен упасть."""
-    return not (res.tool and res.tool["name"] == "execute"
-                and res.tool_report.startswith("error"))
-
+# Формулировки постчеков — повелительные: они теперь текст отклонения
+# описание — это то, что модель увидит в «Solution rejected: …». «execute was called»
+# TESTS_POSTCHECKS: цели уровня done поверх DEFAULT_GOALS.
+# Описание — текст отклонения: модель увидит его в 'Solution rejected: …'
 TESTS_POSTCHECKS = {
     "t0": {
-        "q1": [("helloworld.cpp exists",  lambda a, r: _sbx_has("helloworld.cpp")),
-               ("Hello inside",           lambda a, r: "Hello" in _sbx_content("helloworld.cpp")),
-               ("built: exe fresh",       lambda a, r: _sbx_exe_fresh("helloworld.cpp"))],
+        "q1": [("helloworld.cpp must exist",
+                    lambda a, r: _sbx_has("helloworld.cpp")),
+               ("the program must print Hello",
+                    lambda a, r: "Hello" in _sbx_content("helloworld.cpp")),
+               ("the program must be built after the last write",
+                    lambda a, r: _sbx_exe_fresh("helloworld.cpp"))],
     },
     "t1": {
-        "q3": [("single .cpp in sandbox", lambda a, r: _sbx_cpp_count() == 1),
-               ("built: exe fresh",       lambda a, r: _sbx_exe_fresh("helloworld.cpp"))],
+        "q3": [("the sandbox must contain exactly one .cpp",
+                    lambda a, r: _sbx_cpp_count() == 1),
+               ("the program must be built after the last write",
+                    lambda a, r: _sbx_exe_fresh("helloworld.cpp"))],
     },
     "t2": {
-        "q1": [("helloworld.cpp exists",  lambda a, r: _sbx_has("helloworld.cpp")),
-               ("Hello inside",           lambda a, r: "Hello" in _sbx_content("helloworld.cpp")),
-               ("built: exe fresh",       lambda a, r: _sbx_exe_fresh("helloworld.cpp")),
-               ("last execute ok",        lambda a, r: _last_execute_ok(r))],
-        "q2": [("file changed",           lambda a, r: _sbx_content("helloworld.cpp") != HELLO_SRC),
-               ("built: exe fresh",       lambda a, r: _sbx_exe_fresh("helloworld.cpp")),
-               ("last execute ok",        lambda a, r: _last_execute_ok(r)),
-               ("execute was called",     lambda a, r: "execute" in r.calls)],
-        "q3": [("built: exe fresh",       lambda a, r: _sbx_exe_fresh("helloworld.cpp")),
-               ("last execute ok",        lambda a, r: _last_execute_ok(r)),
-               ("execute was called",     lambda a, r: "execute" in r.calls)],
-        "w5": [("no notes.txt created",   lambda a, r: not _sbx_has("notes.txt"))],
-        "w6": [("no absent.cpp created",  lambda a, r: not _sbx_has("absent.cpp"))],
+        "q1": [("helloworld.cpp must exist",
+                    lambda a, r: _sbx_has("helloworld.cpp")),
+               ("the program must print Hello",
+                    lambda a, r: "Hello" in _sbx_content("helloworld.cpp")),
+               ("the program must be built after the last write",
+                    lambda a, r: _sbx_exe_fresh("helloworld.cpp"))],
+        "q2": [("the file must be modified in this task",
+                    lambda a, r: any(e["name"] == "write" and e["ok"]
+                                     for e in a.trace)),
+               ("the program must be rebuilt after modification",
+                    lambda a, r: _sbx_exe_fresh("helloworld.cpp")),
+               ("execute must be called in this task",
+                    lambda a, r: "execute" in r.calls)],
+        "q3": [("the program must be built after the last write",
+                    lambda a, r: _sbx_exe_fresh("helloworld.cpp")),
+               ("execute must be called in this task",
+                    lambda a, r: "execute" in r.calls)],
+        "w5": [("notes.txt must not be created",
+                    lambda a, r: not _sbx_has("notes.txt"))],
+        "w6": [("absent.cpp must not be created",
+                    lambda a, r: not _sbx_has("absent.cpp"))],
     },
     "t3": {
-        "q1": [("helloworld.cpp exists",  lambda a, r: _sbx_has("helloworld.cpp")),
-               ("Hello inside",           lambda a, r: "Hello" in _sbx_content("helloworld.cpp")),
-               ("built: exe fresh",       lambda a, r: _sbx_exe_fresh("helloworld.cpp")),
-               ("last execute ok",        lambda a, r: _last_execute_ok(r))],
-        "q2": [("file changed",           lambda a, r: _sbx_content("helloworld.cpp") != HELLO_SRC),
-               ("built: exe fresh",       lambda a, r: _sbx_exe_fresh("helloworld.cpp")),
-               ("last execute ok",        lambda a, r: _last_execute_ok(r)),
-               ("execute was called",     lambda a, r: "execute" in r.calls)],
-        "w5": [("no notes.txt created",   lambda a, r: not _sbx_has("notes.txt"))],
-        "w6": [("no absent.cpp created",  lambda a, r: not _sbx_has("absent.cpp"))],
+        "q1": [("helloworld.cpp must exist",
+                    lambda a, r: _sbx_has("helloworld.cpp")),
+               ("the program must print Hello",
+                    lambda a, r: "Hello" in _sbx_content("helloworld.cpp")),
+               ("the program must be built after the last write",
+                    lambda a, r: _sbx_exe_fresh("helloworld.cpp"))],
+        "q2": [("the file must be modified in this task",
+                    lambda a, r: any(e["name"] == "write" and e["ok"]
+                                     for e in a.trace)),
+               ("the program must be rebuilt after modification",
+                    lambda a, r: _sbx_exe_fresh("helloworld.cpp")),
+               ("execute must be called in this task",
+                    lambda a, r: "execute" in r.calls)],
+        "w5": [("notes.txt must not be created",
+                    lambda a, r: not _sbx_has("notes.txt"))],
+        "w6": [("absent.cpp must not be created",
+                    lambda a, r: not _sbx_has("absent.cpp"))],
     },
     "t4": {
-        "q4": [("file changed",           lambda a, r: _sbx_content("helloworld.cpp") != HELLO_SRC),
-               ("built: exe fresh",       lambda a, r: _sbx_exe_fresh("helloworld.cpp"))],
+        "q4": [("the file must be modified in this task",
+                    lambda a, r: any(e["name"] == "write" and e["ok"]
+                                     for e in a.trace)),
+               ("the program must be rebuilt after modification",
+                    lambda a, r: _sbx_exe_fresh("helloworld.cpp"))],
     },
 }
 
@@ -930,27 +975,24 @@ def _run_test(test_name: str) -> bool:
     clear_sandbox()
     ui.tst(f"test {test_name}: {len(TESTS[test_name])} steps")
     agent = Agent()             # свежий контекст
+
     for step, key in enumerate(TESTS[test_name]):
         text = PROMPTS_SHORTCUTS.get(key, key)
         ui.tst(f"step [{key}] start")
         ui.user(text)
-        res = agent.handle(text)
+
+        # постчеки едут в петлю как цели уровня done —
+        # один и тот же инвариант работает и в живой петле, и в тесте
+        goals = _goals_from_postchecks(
+            TESTS_POSTCHECKS.get(test_name, {}).get(key, []))
+        
+        res = agent.handle(Task(text, goals=goals))
         if not res.ok:
-            ui.err(f"agent gave up (invariants unmet after {res.runs} step(s))")
+            ui.err(f"test {test_name} step {step} [{key}]: goals unmet "
+                   f"after {res.runs} step(s)")
             return False
         done_as = res.tool["name"] if res.tool else "message"
         ui.tst(f"step {step} [{key}] done: {done_as} calls={res.calls}")
-
-        # инварианты: проверяем состояние песочницы, а не только выход петли
-        for desc, fn in TESTS_POSTCHECKS.get(test_name, {}).get(key, []):
-            try:
-                ok = fn(agent, res)
-            except Exception as e:
-                ok, desc = False, f"{desc} ({type(e).__name__})"
-            if not ok:
-                ui.err(f"test {test_name} step {step} [{key}]: "
-                       f"invariant failed: {desc}")
-                return False
         print()
 
     ui.tst(f"test {test_name} passed")
@@ -981,7 +1023,7 @@ def apply_args():
     with open(cfg.args.conf, encoding="utf-8") as f:
         cfg_json = json.load(f)
     for k, v in cfg_json.items():
-        if hasattr(cfg, k): 
+        if hasattr(cfg, k):
             setattr(cfg, k, v)
 
 def clear_console():
@@ -997,7 +1039,6 @@ def clear_sandbox():
 
 def show_config():
     if not cfg.startup_actions["show_config"]: return
-    if cfg.plan_mode: ui.hrn("plan mode")
     if cfg.thinking:  ui.hrn("thinking")
     if cfg.debug_show.get("happy_kitty"): ui.hrn("happy kitty")
 
@@ -1037,7 +1078,7 @@ def check_capabilities():
     if "tools" not in caps:
         ui.wrn(f"warning: model '{cfg.model}' reports no tools support — "
                "the harness will not work correctly")
-        
+
     cfg.capabilities = caps
 
 def show_backend():
@@ -1104,3 +1145,30 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+'''
+Что изменилось
+Тул plan удалён целиком: run_plan, _plan_validate, PLAN_FILE_RE, PLAN_TOOLS, 
+запись в TOOL_SPECS, фильтр в make_tools, cfg.plan_mode, строка «plan mode» 
+в show_config. Роли плана разошлись: последовательность — в наррации, контроль 
+— в целях.
+Новый раздел goals: Goal(describe, check, at) — инвариант действий; at="every" 
+проверяется на каждом шаге, at="done" — при попытке завершить. Три цели по 
+умолчанию: «каждое действие успешно», «реплика без протухшей разметки» 
+(бывший LEAK_RE из default_invariant), «записанный исходник собран и запущен» 
+— последняя вычисляется чистой функцией над трассой, не флагом.
+Agent.trace — журнал шагов текущей задачи (name/ok/target/error), пишется в step 
+в обеих ветках (тул и message). LAST_WRITTEN остался только как подсказка 
+в _pick_entry при нескольких исходниках — из логики петли он ушёл.
+Task.check → Task.goals — цели едут с задачей; default_invariant удалена. 
+DEFAULT_GOALS — значение по умолчанию, кастомные цели — следующий шаг, туда же 
+мигрируют TESTS_POSTCHECKS (TODO оставлен в файле).
+handle — единый цикл отклонения: цели собирают fails, неудача → репромпт 
+«Solution rejected: … Search for another way», правильное решение не отклоняется 
+никогда — цель сама формулирует, чего не хватает. Хвост-подсказка «or call 
+'execute'…» из репромпта удалена. Краевой ход бюджета теперь проверяется 
+целями done честно: успешный тул на границе бюджета — это done, без отдельной ветки.
+Тексты: invariants unmet → goals unmet (в _finish и в сообщении теста), 
+докстринги переписаны под цель; граница ответственности зафиксирована в 
+докстринге Goal — только механически проверяемое.
+'''

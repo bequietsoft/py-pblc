@@ -1,14 +1,23 @@
 import os
 import shutil
-import json
+import sys
+from pathlib import Path
 
-from types import SimpleNamespace
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import main
 
 def fresh_sandbox():
     shutil.rmtree(main.cfg.home, ignore_errors=True)
     os.makedirs(main.cfg.home)
+
+def _resp(content="", calls=()):
+    return {"content": content,
+            "calls": [{"id": f"c{i}", "name": n, "args": a}
+                      for i, (n, a) in enumerate(calls)],
+            "stats": {}}
+
+# ────────────────────────────── tools ──────────────────────────────
 
 def test_write_read_roundtrip():
     fresh_sandbox()
@@ -58,59 +67,68 @@ def test_pick_entry_and_execute():
     r = main.run_execute("debug")
     assert "build ok" in r, r
 
-def test_plan_validation():
-    main.clear_sandbox()
-    # валидный план принимается
-    r = main.run_plan(steps=["write helloworld.cpp", "execute debug"])
-    assert r == "plan accepted (2 steps)", r
-    # кривые входы
-    for bad, why in (([], "empty"), (["a"] * 5, "too many"),
-                     ("not a list", "wrong type"), (None, "None")):
-        assert main.run_plan(steps=bad).startswith("error:"), why
-    # декоративный план — отвергнут с диагнозом
-    r = main.run_plan(steps=["do something great", "finish the task"])
-    assert "must start with a tool name" in r, r
-    # сигнатура execute — только debug/release
-    assert "'execute' takes 'debug' or 'release'" in \
-        main.run_plan(steps=["execute build"]), "execute arg"
-    # write без имени файла
-    assert "must name a file" in main.run_plan(steps=["write"]), "write file"
+# ────────────────────────────── goals ──────────────────────────────
 
-
-def _resp(content="", calls=()):
-    return {"content": content,
-            "calls": [{"id": f"c{i}", "name": n, "args": a}
-                      for i, (n, a) in enumerate(calls)],
-            "stats": {}}
-
-
-def test_plan_loop_mock():
-    """Новый транспорт: план → write → execute → финальный доклад (без тула).
-    Проверяет Res.calls и закрытость tool_call_id."""
+def test_goals_loop_mock():
+    """write → execute → финальный доклад. Трейс фиксирует шаги,
+    каждый tool_call закрыт tool-сообщением."""
     main.clear_sandbox()
     seq = [
-        _resp(calls=[("plan", {"steps": ["write helloworld.cpp",
-                                         "execute debug"],
-                               "answer": "План."})]),
         _resp(calls=[("write", {"target": "helloworld.cpp",
-                                "content": "int main(){}",
-                                "answer": "Сохранил."})]),
+                                "content": "int main(){}"})]),
         _resp(calls=[("execute", {"target": "debug"})]),
-        _resp(content="Готово: Hello, World!"),
+        _resp(content="Готово."),
     ]
     agent = main.Agent(chat=lambda msgs, tools: seq.pop(0))
     res = agent.handle("make helloworld.cpp and run")
 
     assert res.done and res.tool is None, res
-    assert res.calls == ["plan", "write", "execute"], res.calls
+    assert res.calls == ["write", "execute"], res.calls
     assert main._sbx_has("helloworld.cpp")
-    # каждый tool_call закрыт tool-сообщением — контракт API соблюдён
+    assert main._sbx_exe_fresh("helloworld.cpp"), "не собран"
+    assert [e["name"] for e in agent.trace] == ["write", "execute", "message"]
+    assert all(e["ok"] for e in agent.trace), agent.trace
     tool_msgs = [m for m in agent.context if m["role"] == "tool"]
-    assert len(tool_msgs) == 3, tool_msgs
+    assert len(tool_msgs) == 2, tool_msgs
     assert all(m["tool_call_id"] for m in tool_msgs), tool_msgs
 
+def test_goal_written_not_built():
+    """Цель 'записал — собери': доклад после write отклоняется,
+    после execute задача закрывается."""
+    main.clear_sandbox()
+    seq = [
+        _resp(calls=[("write", {"target": "helloworld.cpp",
+                                "content": "int main(){}"})]),
+        _resp(content="Сохранил."),                       # попытка закончить
+        _resp(calls=[("execute", {"target": "debug"})]),
+        _resp(content="Готово."),
+    ]
+    agent = main.Agent(chat=lambda msgs, tools: seq.pop(0), max_runs=4)
+    res = agent.handle("make helloworld.cpp and run")
+
+    assert res.ok, res
+    assert main._sbx_exe_fresh("helloworld.cpp"), "execute не выполнен"
+    joined = " ".join((m.get("content") or "") for m in agent.context)
+    assert "not built and run" in joined, joined          # отклонение дошло до модели
+
+def test_edge_success_tool_at_budget():
+    """Краевой ход: успешный execute на границе бюджета закрывает задачу
+    без финального доклада — цели 'done' проверены честно."""
+    main.clear_sandbox()
+    seq = [
+        _resp(calls=[("write", {"target": "helloworld.cpp",
+                                "content": "int main(){}"})]),
+        _resp(calls=[("execute", {"target": "debug"})]),
+    ]
+    agent = main.Agent(chat=lambda msgs, tools: seq.pop(0), max_runs=2)
+    res = agent.handle("make helloworld.cpp and run", budget=2)
+
+    assert res.ok, res
+    assert res.calls == ["write", "execute"], res.calls
+    assert main._sbx_exe_fresh("helloworld.cpp"), "не собран"
+
 def test_give_up_loop_mock():
-    """Ошибка повторяется весь бюджет: ok=False, ровно budget+1 опросов."""
+    """Действие проваливается весь бюджет: ok=False, ровно budget+1 опросов."""
     main.clear_sandbox()
     counter = {"n": 0}
     def chat(msgs, tools):
@@ -122,9 +140,11 @@ def test_give_up_loop_mock():
     assert res is not None and not res.ok, res
     assert counter["n"] == agent.max_runs + 1, counter
     assert res.calls == ["read"] * (agent.max_runs + 1), res.calls
+    joined = " ".join((m.get("content") or "") for m in agent.context)
+    assert "Solution rejected" in joined, joined          # текст отказа — от цели
 
 def test_malformed_tool_call_retry():
-    """Протухший синтаксис = невыполненный дефолт-инвариант: отбой по бюджету."""
+    """Протухший синтаксис = невыполненная цель 'reply must be clean': отбой по бюджету."""
     main.clear_sandbox()
     counter = {"n": 0}
     def chat(msgs, tools):
@@ -139,31 +159,67 @@ def test_malformed_tool_call_retry():
     joined = " ".join((m.get("content") or "") for m in agent.context)
     assert "malformed tool-call markup" in joined, joined
 
-def _malformed() -> dict:
-    return {"content": "<function=write><parameter=target>x.cpp</parameter>",
-            "calls": [], "stats": {}}
 def test_malformed_then_recover():
-    """Один протухший вызов → модель переделывает → задача доводится до конца."""
+    """Один протухший вызов → модель переделывает → доводится до execute → done."""
     main.clear_sandbox()
+    _malformed = {"content": "<function=write><parameter=target>x.cpp</parameter>",
+                  "calls": [], "stats": {}}
     seq = [
-        _malformed(),
+        _malformed,
         _resp(calls=[("write", {"target": "x.cpp", "content": "int main(){}"})]),
-        _resp(content="Создал файл."),
+        _resp(content="Создал файл."),                    # отклонится: не собран
+        _resp(calls=[("execute", {"target": "debug"})]),
+        _resp(content="Готово."),
     ]
-    agent = main.Agent(chat=lambda msgs, tools: seq.pop(0), max_runs=3)
+    agent = main.Agent(chat=lambda msgs, tools: seq.pop(0), max_runs=5)
     res = agent.handle("write x.cpp")
 
     assert res.done, res
-    assert res.calls == ["write"], res.calls            # guard не попал в счёт вызовов
-    assert main._sbx_has("x.cpp")
-    
+    assert res.calls == ["write", "execute"], res.calls
+    assert main._sbx_exe_fresh("x.cpp")
+
+def test_trace_resets_per_task():
+    """Трейс каждой задачи чист: долги прошлой задачи не переносятся."""
+    main.clear_sandbox()
+    seq = [
+        _resp(content="Привет!"),                         # q0: чистый доклад
+        _resp(calls=[("write", {"target": "helloworld.cpp",
+                                "content": "int main(){}"})]),
+        _resp(calls=[("execute", {"target": "debug"})]),
+        _resp(content="Готово."),
+    ]
+    agent = main.Agent(chat=lambda msgs, tools: seq.pop(0))
+    agent.handle("hi")
+    res = agent.handle("make helloworld.cpp and run")
+
+    assert res.ok, res
+    assert [e["name"] for e in agent.trace] == ["write", "execute", "message"]
+
+def test_custom_goals_in_task():
+    """Кастомная цель едёт с задачей: решение без чтения отклоняется,
+    модель ищет новое — читает — задача закрывается."""
+    main.clear_sandbox()
+    main.run_write("x.cpp", "// seeded")             # файл уже есть
+    must_read = main.Goal(
+        "the file must be read before finishing",
+        check=lambda a, r: None if any(
+            e["name"] == "read" and e["ok"] for e in a.trace)
+            else "no successful 'read' in this task",
+        at="done",
+    )
+    seq = [
+        _resp(calls=[("write", {"target": "x.cpp", "content": "int main(){}"})]),
+        _resp(content="Записал."),                    # отклонено: чтения не было
+        _resp(calls=[("read", {"target": "x.cpp"})]),
+        _resp(content="Прочитал."),
+    ]
+    agent = main.Agent(chat=lambda msgs, tools: seq.pop(0), max_runs=4)
+    res = agent.handle(main.Task("read x.cpp", goals=[must_read]))
+
+    assert res.ok, res
+    assert res.calls == ["write", "read"], res.calls
     joined = " ".join((m.get("content") or "") for m in agent.context)
-
-    # assert "malformed tool call" in joined, joined
-    assert "malformed tool-call markup" in joined, joined
-
-
-
+    assert "no successful 'read'" in joined, joined   # отклонение дошло до модели
 
 ALL_TESTS = [
     test_write_read_roundtrip,
@@ -172,11 +228,14 @@ ALL_TESTS = [
     test_absolute_path_behavior,
     test_list_hides_artifacts,
     test_pick_entry_and_execute,
-    test_plan_validation,
-    test_plan_loop_mock,
+    test_goals_loop_mock,
+    test_goal_written_not_built,
+    test_edge_success_tool_at_budget,
     test_give_up_loop_mock,
     test_malformed_tool_call_retry,
-    test_malformed_then_recover
+    test_malformed_then_recover,
+    test_trace_resets_per_task,
+    test_custom_goals_in_task,
 ]
 
 for t in ALL_TESTS:
